@@ -1625,24 +1625,34 @@ export = function plugin(app: SkApp): SignalKPlugin {
       // and where its format keeps its settings, so the panel's form does not put an old one back on its next Save.
       meshAction: async (name, action) => {
         if (!config || !pluginOptions || stopped) throw new NotStartedError();
+        // The start this action belongs to, and its mesh format (the format changes only with a restart). After each
+        // wait the action goes on only under that same start: a stop has cleared the configuration, and a start since
+        // has its own list, which may be another format's.
+        const gen = startGen;
+        const format = config.mesh.format;
+        const sameStart = (): ResolvedConfig => {
+          if (!config || stopped || gen !== startGen) throw new NotStartedError();
+          return config;
+        };
         const list = new Set(config.mesh.downloads);
         if (action === 'remove' || action === 'cancel') list.delete(name);
         else list.add(name);
         const downloads = [...list];
-        const next: PluginConfig = { ...pluginOptions, mesh: meshWithDownloads(pluginOptions.mesh, config.mesh.format, downloads) };
+        const next: PluginConfig = { ...pluginOptions, mesh: meshWithDownloads(pluginOptions.mesh, format, downloads) };
         if (app.savePluginOptions)
           await new Promise<void>((resolve, reject) => app.savePluginOptions!(next, err => (err ? reject(err) : resolve())));
         // Only once the options are saved: a failed save leaves no request behind for a later pass to act on.
+        sameStart().mesh.downloads = downloads;
         pluginOptions = next;
-        config.mesh.downloads = downloads;
         meshes.setDownloads(downloads);
         if (action === 'redownload') meshes.redownload(name);
         if (action === 'download' || action === 'update') meshes.request(name);
         if (action === 'cancel') meshes.cancel(name);
         await meshes.refresh();
+        sameStart();
         return {
           downloads,
-          downloads_settings_path: meshSettingsPath(config.mesh.format),
+          downloads_settings_path: meshSettingsPath(format),
           ...meshes.status(),
           rough_cut: roughCutStatus(),
         };

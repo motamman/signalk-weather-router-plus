@@ -16,7 +16,12 @@ uses [Semantic Versioning](https://semver.org/).
   `mesh.formats.v2.catalogUrl`), its own download list
   (`mesh.formats.v2.downloads`) and its own folder in the plugin
   data directory (`mesh-v2/` beside `mesh/`), so choosing the other
-  format downloads nothing until Download is pressed and deletes nothing.
+  format leaves the first one's copies on disk, unopened. A format chosen
+  with an empty download list downloads nothing until Download is
+  pressed. One chosen with a saved list is treated as at any start: its
+  ticked meshes that are missing or outdated are downloaded without a
+  Download press, and a stored mesh of that format that is not on the
+  list is removed.
   One format is in use at a time: a catalogue row of the other format is
   not downloaded and says so on its row (a row must now state its
   `format.index_version`; one without it is not downloaded), and a mesh

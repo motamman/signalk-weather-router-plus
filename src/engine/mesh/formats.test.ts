@@ -65,6 +65,21 @@ test('a version 2 mesh is read to the same triangles as its version 1 twin, and 
   );
 });
 
+test('a version 2 tile as read holds its header and the eight shared columns only, with the values of its version 1 twin', () => {
+  withTwins([{ i: 0, j: 0, depth: 12 }], (v1, v2) => {
+    const s1 = MeshStore.open(v1);
+    const s2 = MeshStore.open(v2);
+    const a = s1.readTileArrays(s1.index.tiles[0]);
+    const b = s2.readTileArrays(s2.index.tiles[0]);
+    assert.equal(b.n, 2);
+    for (const k of ['corners', 'nb', 'mult', 'depth', 'clear', 'hazv', 'rev', 'flags'] as const) {
+      assert.deepEqual([...b[k]], [...a[k]], k);
+      // What the array keeps in memory: not the 42 bytes a triangle of the columns that are not read.
+      assert.equal(b[k].buffer.byteLength, 32 + b.n * 80, k);
+    }
+  });
+});
+
 test('a version 2 mesh has no tile without chart data: none is looked for, none is left out', () => {
   withTwins(
     [

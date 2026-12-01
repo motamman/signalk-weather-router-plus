@@ -51,8 +51,11 @@ test only blocks a triangle that has a depth below the boat's
 `src/engine/mesh/check.ts`). A hazard, mark or structure flag still blocks
 it, and the route result reports the metres run over unknown depth per leg
 (`unknownDepthM`, `check.ts`). Owner, 2026-11-18: leave it as it is.
+Reversed 2026-11-21 ([decisions.md](decisions.md)): inside the US chart
+mesh a route is not to cross water with no charted depth. Not built; what
+is owed is under "Needs" below.
 
-Why it is left: "no depth" is at least three different things and the mesh
+Why it was left on 2026-11-18: "no depth" is at least three different things and the mesh
 files do not say which. Chart data of 01CGD (2026-09-07), six positions:
 
 1. A coarser chart has the depth, but the mesh build reads the detailed
@@ -70,9 +73,11 @@ was built from is examined, read case 1 as "seen at two positions", not as
 how the build works. Details in the mesh build's TODO.
 
 Blocking all of it closes open sea; allowing all of it leaves unsurveyed
-water at the shore open. The plugin's own rule only separates a whole tile
-in which every triangle has no depth (`scanNoChartTiles`,
-`src/engine/mesh/store.ts`): such a tile is left out of the mesh.
+water at the shore open. The plugin's own rule, for a version 1 mesh only,
+separates a whole tile in which every triangle has no depth
+(`scanNoChartTiles`, `src/engine/mesh/store.ts`): such a tile is left out
+of the mesh. A version 2 mesh holds charted water only, and no such tile
+is looked for in it (`MESH_FORMATS`, same file).
 
 Measured on brain, 2026-11-18, the seven US meshes, tiles that hold chart
 data (`~/memdiag/nodepth.js`, output `~/memdiag/nodepth.out`): 193,497 km²
@@ -84,9 +89,20 @@ touch the shore only hold 1,072 km², and the charted water beside those is
 under 2 m for 66 to 95 % of their borders, by mesh. How the area splits
 between the three cases is not measured.
 
-Needs: the mesh build to record which case a triangle is (to do in the
-mesh build's own TODO). Then cases 1 and 2 follow rules that already
-exist, and only case 3 needs a decision. No change here until then.
+Needs (decision of 2026-11-21, [decisions.md](decisions.md)), design
+first, in this order: the mesh build change (for each spot, the most
+detailed zoom at which the chart covers it; in a scratch copy only on
+2026-11-21), the meshes rebuilt, then the router change here
+(`blockedTriangles` in `src/engine/mesh/route.ts`, `blockedKind` in
+`src/engine/mesh/check.ts`), so that inside the US chart mesh a route does
+not cross a triangle with no charted depth.
+
+Not decided, to be asked with the design: what the router does with water
+inside a mesh's rectangle that no chart covers (around 42.6307, −67.3709,
+for example), in a tile that also has charted water.
+
+Until the router change is built, a triangle with no depth is still
+usable.
 
 ## A wave limit when the forecast has no waves: warn
 

@@ -82,9 +82,11 @@ choices. Decision: leave as it is.
 
 ### Where the charts end (the chartless-tile rule): measurement delayed until the new mesh is built
 
-A 0.25° tile in which every triangle has no depth is treated as outside the
-charts and its water goes to the coastline search (`scanNoChartTiles`,
-`MeshStore.open`, `src/engine/mesh/store.ts`). The owner's condition of
+In a version 1 mesh, a 0.25° tile in which every triangle has no depth is
+treated as outside the charts and its water goes to the coastline search
+(`scanNoChartTiles`, `MeshStore.open`, `src/engine/mesh/store.ts`). A
+version 2 mesh holds charted water only, and no such tile is looked for in
+it (`MESH_FORMATS`, same file). The owner's condition of
 2026-10-12: this inference must be measured against the charts' own
 coverage before it is trusted. Not done: a comparison on 2026-11-18 used
 local chart data of another build than the mesh's and is void. Decision,

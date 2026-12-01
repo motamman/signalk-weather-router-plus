@@ -102,6 +102,8 @@ export function meshTileFormat(version: unknown): MeshTileFormat | undefined {
 }
 
 const HEADER_BYTES = 32;
+/** Bytes per triangle of the eight columns both formats hold, first in a tile (the file's comment): 48 + 12 + 4 × 4 + 3 + 1. */
+const SHARED_TRIANGLE_BYTES = 80;
 /** The tiles without chart data, kept in the mesh folder: { version, indexSize, indexMtimeMs, files }. */
 export const NOCHART_FILE = '.wrp-nochart.json';
 const NOCHART_VERSION = 1;
@@ -469,6 +471,14 @@ export class MeshStore {
     if (n !== info.n) throw new Error(`mesh tile ${info.file}: ${n} triangles, index says ${info.n}`);
     const bytes = HEADER_BYTES + n * this.format.triangleBytes;
     if (buf.length !== bytes) throw new Error(`mesh tile ${info.file}: ${buf.length} bytes, expected ${bytes}`);
+    // A version 2 tile goes on past the eight columns read here: the views are laid over a copy that ends with them,
+    // so what they keep in memory holds none of the columns that are not read.
+    const shared = HEADER_BYTES + n * SHARED_TRIANGLE_BYTES;
+    if (buf.length > shared) {
+      const own = Buffer.allocUnsafeSlow(shared);
+      buf.copy(own, 0, 0, shared);
+      buf = own;
+    }
     // Typed-array views need 8-byte alignment; a small file may come from Node's shared pool.
     if ((buf.byteOffset + HEADER_BYTES) % 8 !== 0) buf = Buffer.from(buf);
     let at = buf.byteOffset + HEADER_BYTES;

@@ -1272,9 +1272,13 @@ version 2 is listed by `…/US-ENC/charts/mesh-v2/mesh/index.json` (or
 `mesh.formats.v2.catalogUrl`), its downloads are named in
 `mesh.formats.v2.downloads` and kept in `<data dir>/mesh-v2/`, beside
 version 1's `<data dir>/mesh/`.
-Choosing the other format therefore downloads nothing until Download is
-pressed, and deletes nothing: the other format's copies stay on disk,
-unopened. Only meshes of the format in use are opened. A catalogue row
+Choosing the other format therefore leaves the first one's copies as they
+are: the other format's copies stay on disk, unopened. A format chosen
+with an empty download list downloads nothing until Download is pressed.
+One chosen with a saved list is treated as at any start: its ticked
+meshes that are missing or outdated are downloaded without a Download
+press, and a stored mesh of that format that is not on the list is
+removed. Only meshes of the format in use are opened. A catalogue row
 says which format it is (`format.index_version`); one of the other
 format, or one that does not say, is set aside on its row and not
 downloaded. A mesh on disk is compared with the setting by the version
