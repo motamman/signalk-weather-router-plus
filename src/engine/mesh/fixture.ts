@@ -8,7 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { wrapEdge } from '../../geo/geodesy';
 import type { PagedMesh, WaterFilter } from './paged';
-import { NO_HAZARD, NO_VALUE } from './store';
+import { MESH_FORMATS, NO_HAZARD, NO_VALUE } from './store';
 
 /** A triangle as three [x, y] corners (lon, lat in degrees with xScale 1). */
 export type Tri = number[][];
@@ -16,6 +16,8 @@ export type Tri = number[][];
 /**
  * Write one tile file: unit-square triangles, mult 1, no clearance, no
  * hazard; depth per triangle (default none), flags per triangle (default 0).
+ * `version` is the index.json version whose tile format is written (store.ts
+ * MESH_FORMATS); a version 2 tile's sides and corners carry no mark.
  */
 export function writeTile(
   dir: string,
@@ -24,11 +26,13 @@ export function writeTile(
   nb: number[][],
   rev: number[][],
   depths?: number[],
-  flags?: number[]
+  flags?: number[],
+  version = 1
 ): void {
   const n = tris.length;
-  const buf = Buffer.alloc(32 + n * (48 + 12 + 16 + 3 + 1));
-  buf.write('WRPMESH1', 0, 'latin1');
+  const format = MESH_FORMATS[version];
+  const buf = Buffer.alloc(32 + n * format.triangleBytes);
+  buf.write(format.magic, 0, 'latin1');
   buf.writeUInt32LE(n, 8);
   let at = 32;
   for (const t of tris)
@@ -67,6 +71,21 @@ export function writeTile(
     buf.writeUInt8(flags ? flags[i] : 0, at);
     at += 1;
   }
+  if (version === 2) {
+    // sideFlags (0: no mark), sideClear (none), sideHazv (no hazard), cornerFlags (0), cornerVal (no hazard).
+    at += n * 3;
+    for (const v of [NO_VALUE, NO_HAZARD]) {
+      for (let i = 0; i < n * 3; i++) {
+        buf.writeFloatLE(v, at);
+        at += 4;
+      }
+    }
+    at += n * 3;
+    for (let i = 0; i < n * 3; i++) {
+      buf.writeFloatLE(NO_HAZARD, at);
+      at += 4;
+    }
+  }
   if (at !== buf.length) throw new Error(`fixture tile: wrote ${at} of ${buf.length} bytes`);
   fs.writeFileSync(path.join(dir, file), buf);
 }
@@ -94,9 +113,15 @@ export function squareTile(i: number, j: number): Tri[] {
  * (default 10 m, 0). Index origin (`west`, 0), xScale 1: column i is the degree
  * from `west + i` eastwards, and a column at or past 180 is stored as the mesh
  * format stores it (store.ts, the date line): its longitudes from -180, the
- * index's box with its west greater than its east. Returns the mesh folder.
+ * index's box with its west greater than its east. `version` is the index.json
+ * version written, tiles in its format (writeTile). Returns the mesh folder.
  */
-export function writeGridMesh(dir: string, cells: { i: number; j: number; depth?: number; flags?: number }[], west = 0): string {
+export function writeGridMesh(
+  dir: string,
+  cells: { i: number; j: number; depth?: number; flags?: number }[],
+  west = 0,
+  version = 1
+): string {
   /** The longitude of column i's west edge, as stored. */
   const lonOf = (i: number): number => (west + i >= 180 ? west + i - 360 : west + i);
   const id = new Map(cells.map((c, k) => [`${c.i},${c.j}`, k]));
@@ -116,13 +141,13 @@ export function writeGridMesh(dir: string, cells: { i: number; j: number; depth?
     const file = `t_${i}_${j}.bin`;
     const d = c.depth ?? 10;
     const f = c.flags ?? 0;
-    writeTile(dir, file, squareTile(lonOf(i), j), nb, rev, [d, d], [f, f]);
+    writeTile(dir, file, squareTile(lonOf(i), j), nb, rev, [d, d], [f, f], version);
     return { i, j, file, first: 2 * k, n: 2, bbox: [lonOf(i), j, lonOf(i) + 1, j + 1] };
   });
   fs.writeFileSync(
     path.join(dir, 'index.json'),
     JSON.stringify({
-      version: 1,
+      version,
       west,
       south: 0,
       east: wrapEdge(west + Math.max(...cells.map(c => c.i)) + 1),

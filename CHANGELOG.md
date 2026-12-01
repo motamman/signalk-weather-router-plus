@@ -8,6 +8,35 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- **Chart meshes: a second mesh format (version 2, `WRPMESH2`) can be
+  read, chosen by a setting; version 1 stays the default.** Plugin
+  configuration, *Chart meshes → Mesh format* (`mesh.format`: `v1`,
+  `v2`). Each format has its own catalogue (version 2:
+  `…/US-ENC/charts/mesh-v2/mesh/index.json`, or
+  `mesh.formats.v2.catalogUrl`), its own download list
+  (`mesh.formats.v2.downloads`) and its own folder in the plugin
+  data directory (`mesh-v2/` beside `mesh/`), so choosing the other
+  format downloads nothing until Download is pressed and deletes nothing.
+  One format is in use at a time: a catalogue row of the other format is
+  not downloaded and says so on its row (a row must now state its
+  `format.index_version`; one without it is not downloaded), and a mesh
+  on disk of the other format, by the version in its own `index.json`,
+  whether downloaded or in your own mesh folder, is not opened: the
+  panel says why, and a route carries a
+  `WARNING: chart mesh … not used` line for it. A mesh whose
+  `index.json` cannot be read, or carries no version number, is left out
+  the same way under either format, with what reading it found as the
+  reason (before, the route's own attempt to open it gave the reason, and
+  the panel showed such a downloaded copy as ready). **A version 2 mesh is
+  for trials only:** it carries rocks, wrecks, obstructions, marks,
+  bridges and cables as marks on the sides and corners of its triangles,
+  and this version reads only the eight triangle columns the two formats
+  share, not those marks, so a route on a version 2 mesh can pass over a
+  charted rock or wreck. A version 2 mesh holds charted water only, so no
+  tile without chart data is looked for in it. Checked by the unit tests
+  on small meshes written in both formats; not yet run on a published
+  version 2 mesh on the test box.
+
 - **Ensembles: route each member of ECMWF IFS ENS and AIFS ENS.**
   Optional and off by default (plugin configuration, *Download
   ensembles*: which ensembles, at least one, and 5 to 50 members). Each

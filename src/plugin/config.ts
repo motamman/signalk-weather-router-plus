@@ -18,7 +18,16 @@ import type { DrawbridgeChoice } from '../engine/mesh/route';
 import { DEFAULT_LIMIT_AVOID_STRENGTH, DEFAULT_LIMIT_MODE, type LimitMode } from '../engine/legsim';
 import { makeVessel, type VesselParams } from '../vessel/vessel';
 import type { RouterKind } from '../engine/router';
-import { DEFAULT_MESH_CATALOG_URL } from './meshes';
+import {
+  DEFAULT_MESH_FORMAT,
+  isMeshFormatChoice,
+  MESH_FORMAT_CHOICES,
+  MESH_FORMAT_IDS,
+  type MeshFormatChoice,
+  meshFormatSettings,
+  type MeshFormatSettings,
+  meshSettingsPath,
+} from './meshes';
 import { HOUR_S } from '../geo/units';
 import {
   ECMWF_MIRROR_LABELS,
@@ -41,8 +50,13 @@ export interface PluginConfig {
   meshDir?: string;
   /** Managed meshes: the catalogue of published meshes and the names ticked for download (plugin/meshes.ts). */
   mesh?: {
+    /** The mesh format in use (meshes.ts MESH_FORMAT_CHOICES); unset = DEFAULT_MESH_FORMAT. */
+    format?: MeshFormatChoice;
+    /** The version 1 format's catalogue and download list, where every earlier version kept them (meshes.ts meshSettingsPath). */
     catalogUrl?: string;
     downloads?: string[];
+    /** Every other format's own catalogue and download list, by format id. */
+    formats?: Partial<Record<MeshFormatChoice, MeshFormatSettings>>;
     /** Downloaded meshes switched off for routing (kept on disk). */
     disabled?: string[];
     /** Names whose copy in `meshDir` is routed on even when a newer download exists (the panel's "my folder" choice). */
@@ -124,8 +138,19 @@ export interface ResolvedConfig {
   polarSource: 'auto' | 'files' | 'signalk';
   /** A mesh folder managed by hand, or null. */
   meshDir: string | null;
-  /** Managed meshes: catalogue URL, the names ticked, and the store directory the copies live in. */
-  mesh: { catalogUrl: string; downloads: string[]; disabled: string[]; preferLocal: string[]; preferDownload: string[]; storeDir: string };
+  /**
+   * Managed meshes: the mesh format in use, and that format's catalogue URL, names ticked and store directory (the
+   * copies live there).
+   */
+  mesh: {
+    format: MeshFormatChoice;
+    catalogUrl: string;
+    downloads: string[];
+    disabled: string[];
+    preferLocal: string[];
+    preferDownload: string[];
+    storeDir: string;
+  };
   polarFile: string | null;
   polarsDir: string | null;
   /** Where user polars are kept and generated ones written (see polars.ts PolarLibraryConfig.userDir). */
@@ -274,6 +299,18 @@ export const ENSEMBLE_DEFAULTS: { enabled: boolean; models: EnsembleModelId[]; m
   members: 5,
 };
 
+/**
+ * What the mesh format setting does and what a version 2 mesh is not yet routed on, for the plugin config's schema and
+ * the configuration panel (configChoices).
+ */
+export const MESH_FORMAT_NOTE =
+  'Which of the two published chart mesh formats the router uses. Each has its own catalogue, download list and folder ' +
+  'in the plugin data directory: choosing the other one downloads nothing until you press Download, and deletes nothing. ' +
+  'Only meshes of the chosen format are opened; one of the other format in your own mesh folder is left out and listed with the reason. ' +
+  'WARNING, version 2: a version 2 mesh carries rocks, wrecks, obstructions, marks, bridges and cables as marks on the sides and ' +
+  'corners of its triangles, and this version of the plugin does not read those marks. A route on a version 2 mesh avoids only ' +
+  'what its triangles themselves say, so it can pass over a charted rock or wreck. For trials only.';
+
 export const CONFIG_SCHEMA = {
   type: 'object',
   description:
@@ -291,6 +328,14 @@ export const CONFIG_SCHEMA = {
       type: 'object',
       title: 'Chart meshes',
       properties: {
+        format: {
+          type: 'string',
+          title: 'Mesh format',
+          enum: [...MESH_FORMAT_IDS],
+          enumNames: MESH_FORMAT_IDS.map(id => MESH_FORMAT_CHOICES[id].label),
+          default: DEFAULT_MESH_FORMAT,
+          description: MESH_FORMAT_NOTE,
+        },
         catalogUrl: {
           type: 'string',
           title: 'Mesh catalogue URL',
@@ -303,6 +348,34 @@ export const CONFIG_SCHEMA = {
           description:
             'Names from the catalogue (01CGD, 07CGD, …); each is mirrored into the plugin data directory and kept current. An unticked mesh is deleted.',
           items: { type: 'string' },
+        },
+        formats: {
+          type: 'object',
+          title: 'Catalogue and downloads of the other mesh formats',
+          description: 'The two settings above are those of Version 1. Every other format keeps its own here, by format.',
+          // One object per format that keeps its settings here (meshes.ts meshSettingsPath).
+          properties: Object.fromEntries(
+            MESH_FORMAT_IDS.filter(id => meshSettingsPath(id).length > 0).map(id => [
+              id,
+              {
+                type: 'object',
+                title: MESH_FORMAT_CHOICES[id].label,
+                properties: {
+                  catalogUrl: {
+                    type: 'string',
+                    title: 'Mesh catalogue URL',
+                    description: `The index.json listing the published meshes of this format. Blank = ${MESH_FORMAT_CHOICES[id].catalogUrl}.`,
+                  },
+                  downloads: {
+                    type: 'array',
+                    title: 'Meshes to download',
+                    description: `Names from this format's catalogue; each is mirrored into the plugin data directory (its own folder, ${MESH_FORMAT_CHOICES[id].storeFolder}) and kept current while this is the mesh format. An unticked mesh is deleted.`,
+                    items: { type: 'string' },
+                  },
+                },
+              },
+            ])
+          ),
         },
         disabled: {
           type: 'array',
@@ -473,8 +546,19 @@ export function configChoices(): {
   ensemble_members: readonly number[];
   ensemble_defaults: typeof ENSEMBLE_DEFAULTS;
   ensemble_note: string;
+  /** `settings_path`: the keys from the config's `mesh` object to the format's own `catalogUrl` and `downloads`. */
+  mesh_formats: { id: MeshFormatChoice; label: string; settings_path: string[] }[];
+  mesh_format_default: MeshFormatChoice;
+  mesh_format_note: string;
 } {
   return {
+    mesh_formats: MESH_FORMAT_IDS.map(id => ({
+      id,
+      label: MESH_FORMAT_CHOICES[id].label,
+      settings_path: meshSettingsPath(id),
+    })),
+    mesh_format_default: DEFAULT_MESH_FORMAT,
+    mesh_format_note: MESH_FORMAT_NOTE,
     mirrors: MIRRORS.map(id => ({ id, label: ECMWF_MIRROR_LABELS[id] })),
     mirror_default: DEFAULT_MIRROR,
     ensembles: ENSEMBLE_MODELS.map(id => ({ id, name: ENSEMBLES[id].name })),
@@ -536,6 +620,12 @@ export function resolveConfig(raw: PluginConfig | undefined, settings: AppSettin
   if (!isEcmwfMirror(mirror)) throw new Error(`config forecast.mirror: ${String(mirror)} is not one of ${MIRRORS.join(', ')}`);
   if (c.polarSource !== undefined && c.polarSource !== 'auto' && c.polarSource !== 'files' && c.polarSource !== 'signalk')
     throw new Error('config polarSource: expected auto, files or signalk');
+  const meshFormat = c.mesh?.format ?? DEFAULT_MESH_FORMAT;
+  if (!isMeshFormatChoice(meshFormat))
+    throw new Error(`config mesh.format: ${String(meshFormat)} is not one of ${MESH_FORMAT_IDS.join(', ')}`);
+  // The catalogue and the download list of the format in use: each format keeps its own (meshes.ts meshFormatSettings).
+  const meshChoice = MESH_FORMAT_CHOICES[meshFormat];
+  const { catalogUrl: meshCatalogUrl, downloads: meshDownloads } = meshFormatSettings(c.mesh, meshFormat);
   const harmonicDir = c.currents?.harmonicDir;
   const ensemble = resolveEnsemble(c.forecast?.ensemble);
   const v = settings.vessel;
@@ -548,8 +638,9 @@ export function resolveConfig(raw: PluginConfig | undefined, settings: AppSettin
     landShapefiles: land,
     meshDir: c.meshDir && c.meshDir.trim() ? c.meshDir.trim() : null,
     mesh: {
-      catalogUrl: c.mesh?.catalogUrl && c.mesh.catalogUrl.trim() ? c.mesh.catalogUrl.trim() : DEFAULT_MESH_CATALOG_URL,
-      downloads: Array.isArray(c.mesh?.downloads) ? c.mesh.downloads.map(s => String(s).trim()).filter(Boolean) : [],
+      format: meshFormat,
+      catalogUrl: typeof meshCatalogUrl === 'string' && meshCatalogUrl.trim() ? meshCatalogUrl.trim() : meshChoice.catalogUrl,
+      downloads: Array.isArray(meshDownloads) ? meshDownloads.map(s => String(s).trim()).filter(Boolean) : [],
       disabled: Array.isArray(c.mesh?.disabled) ? c.mesh.disabled.map(s => String(s).trim()).filter(Boolean) : [],
       preferLocal: Array.isArray(c.mesh?.preferLocal) ? c.mesh.preferLocal.map(s => String(s).trim()).filter(Boolean) : [],
       preferDownload: Array.isArray(c.mesh?.preferDownload) ? c.mesh.preferDownload.map(s => String(s).trim()).filter(Boolean) : [],

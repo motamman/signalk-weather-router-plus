@@ -20,6 +20,12 @@
  * set is found from the depth column alone and kept beside index.json
  * (NOCHART_FILE), so a mesh opened per leg does not read it again.
  *
+ * Two tile formats are read, named by index.json's version (MESH_FORMATS). Version 1 is the format below. Version 2
+ * (magic 'WRPMESH2') holds charted water only, so it has no tile without chart data and none is looked for; its tile
+ * has the same eight columns and then five more for the marks on a triangle's sides and corners (sideFlags uint8[n*3],
+ * sideClear float32[n*3], sideHazv float32[n*3], cornerFlags uint8[n*3], cornerVal float32[n*3]). Those five are not
+ * read here: a version 2 mesh is routed on its eight triangle columns alone.
+ *
  * Tile file (little-endian): 32-byte header (magic 'WRPMESH1', uint32 n,
  * float64 originLon, float64 originLat, 4 bytes pad), then
  *   corners    float64[n*6]  (x0, y0, x1, y1, x2, y2): x = lon × xScale (the
@@ -70,7 +76,31 @@ export const NO_HAZARD = 1e9;
 /** hazv of a hazard whose charted depth is unknown: blocked for any draught. */
 export const HAZARD_DEPTH_UNKNOWN = -1e9;
 
-const MAGIC = 'WRPMESH1';
+/** One tile format: what a mesh folder of that index.json version holds. */
+export interface MeshTileFormat {
+  /** The first eight bytes of every tile file. */
+  magic: string;
+  /** Bytes a tile file holds per triangle after its header (the columns of the file's comment, summed). */
+  triangleBytes: number;
+  /** The build meshed every tile of its rectangle, so the tiles no chart covers are found and left out on opening (the file's comment). */
+  unchartedTiles: boolean;
+}
+
+/**
+ * The tile formats this code reads, by index.json version; the one place a version, its magic and its tile size are
+ * named. Version 1: 48 + 12 + 4 × 4 + 3 + 1 bytes per triangle. Version 2: the same, then 3 + 12 + 12 + 3 + 12 for the
+ * marks on sides and corners.
+ */
+export const MESH_FORMATS: Readonly<Record<number, MeshTileFormat>> = {
+  1: { magic: 'WRPMESH1', triangleBytes: 80, unchartedTiles: true },
+  2: { magic: 'WRPMESH2', triangleBytes: 122, unchartedTiles: false },
+};
+
+/** The tile format of an index.json version, or undefined for a version this code does not read. */
+export function meshTileFormat(version: unknown): MeshTileFormat | undefined {
+  return typeof version === 'number' && Object.hasOwn(MESH_FORMATS, version) ? MESH_FORMATS[version] : undefined;
+}
+
 const HEADER_BYTES = 32;
 /** The tiles without chart data, kept in the mesh folder: { version, indexSize, indexMtimeMs, files }. */
 export const NOCHART_FILE = '.wrp-nochart.json';
@@ -236,6 +266,8 @@ export class MeshStore {
     readonly dir: string,
     /** The index with the tiles without chart data left out (the triangle count as built). */
     readonly index: MeshIndex,
+    /** The tile format of the index's version. */
+    private readonly format: MeshTileFormat,
     gaps: [number, number][] = []
   ) {
     for (const t of index.tiles) this.byIJ.set(`${t.i},${t.j}`, t);
@@ -255,13 +287,17 @@ export class MeshStore {
   /** Open a mesh folder; throws when index.json is missing or not a version this code reads. Tiles without chart data are left out. */
   static open(dir: string): MeshStore {
     const index = JSON.parse(fs.readFileSync(path.join(dir, 'index.json'), 'utf8')) as MeshIndex;
-    if (index.version !== 1) throw new Error(`mesh ${dir}: index version ${index.version}, this plugin reads version 1`);
+    const format = meshTileFormat(index.version);
+    if (!format)
+      throw new Error(`mesh ${dir}: index version ${index.version}, this plugin reads versions ${Object.keys(MESH_FORMATS).join(' and ')}`);
+    if (!format.unchartedTiles) return new MeshStore(dir, index, format);
     const none = noChartTiles(dir, index);
-    if (!none.size) return new MeshStore(dir, index);
+    if (!none.size) return new MeshStore(dir, index, format);
     const left = index.tiles.filter(t => none.has(t.file));
     return new MeshStore(
       dir,
       { ...index, tiles: index.tiles.filter(t => !none.has(t.file)) },
+      format,
       left.map(t => [t.first, t.first + t.n])
     );
   }
@@ -428,9 +464,11 @@ export class MeshStore {
    */
   readTileArrays(info: MeshTileInfo): TileArrays {
     let buf: Buffer = fs.readFileSync(path.join(this.dir, info.file));
-    if (buf.toString('latin1', 0, 8) !== MAGIC) throw new Error(`mesh tile ${info.file}: bad magic`);
+    if (buf.toString('latin1', 0, 8) !== this.format.magic) throw new Error(`mesh tile ${info.file}: bad magic`);
     const n = buf.readUInt32LE(8);
     if (n !== info.n) throw new Error(`mesh tile ${info.file}: ${n} triangles, index says ${info.n}`);
+    const bytes = HEADER_BYTES + n * this.format.triangleBytes;
+    if (buf.length !== bytes) throw new Error(`mesh tile ${info.file}: ${buf.length} bytes, expected ${bytes}`);
     // Typed-array views need 8-byte alignment; a small file may come from Node's shared pool.
     if ((buf.byteOffset + HEADER_BYTES) % 8 !== 0) buf = Buffer.from(buf);
     let at = buf.byteOffset + HEADER_BYTES;
@@ -456,8 +494,7 @@ export class MeshStore {
     const rev = new Int8Array(buf.buffer, at, n * 3);
     at += n * 3;
     const flags = new Uint8Array(buf.buffer, at, n);
-    at += n;
-    if (at - buf.byteOffset !== buf.length) throw new Error(`mesh tile ${info.file}: ${buf.length} bytes, expected ${at - buf.byteOffset}`);
+    // The eight columns both formats share end here; what follows in a version 2 tile (the file's comment) is not read.
     return { n, corners, nb, mult, depth, clear, hazv, rev, flags };
   }
 

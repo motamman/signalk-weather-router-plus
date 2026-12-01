@@ -48,7 +48,7 @@ import { hasStep, TilePrebuilder } from './plugin/prebuild';
 import { runLastMs, type ArcoRun } from './data/arco';
 import { gshhgInstalled, gshhgInstalledAt, unreadableCoastlines } from './geo/gshhg';
 import { Coastline } from './plugin/coastline';
-import { localMeshes, MeshManager, meshesToOpen, readyMeshDirs } from './plugin/meshes';
+import { MESH_FORMAT_CHOICES, MeshManager, meshesInUse, meshSettingsPath, meshWithDownloads } from './plugin/meshes';
 import {
   coarseFile,
   coarseKey,
@@ -332,8 +332,8 @@ export = function plugin(app: SkApp): SignalKPlugin {
       c.polarUserDir = path.join(app.getDataDirPath(), 'polars', 'user');
     } else c.polarUserDir = path.join(c.polarsDir, 'user');
     if (!c.polarFile) c.polarFile = BUNDLED_DEFAULT_POLAR;
-    // Downloaded meshes live in the data directory (plugin/meshes.ts).
-    c.mesh.storeDir = path.join(app.getDataDirPath(), 'mesh');
+    // Downloaded meshes live in the data directory, each mesh format in its own folder (plugin/meshes.ts).
+    c.mesh.storeDir = path.join(app.getDataDirPath(), MESH_FORMAT_CHOICES[c.mesh.format].storeFolder);
     return c;
   }
 
@@ -401,13 +401,7 @@ export = function plugin(app: SkApp): SignalKPlugin {
       bufferM: config.routing.navigableBufferM,
       openingBridges: config.routing.drawbridges === 'avoid' ? 'avoid' : 'open',
     });
-    const open = meshesToOpen(
-      config.mesh.storeDir ? readyMeshDirs(config.mesh.storeDir) : [],
-      localMeshes(config.meshDir),
-      config.mesh.disabled,
-      config.mesh.preferLocal,
-      config.mesh.preferDownload
-    );
+    const { open } = meshesInUse(config.mesh, config.meshDir);
     const all = open.flatMap(m => m.dirs.map(d => ({ name: m.name, dir: d })));
     const dirs = all.filter(d => !only || d.name === only);
     /** The other mesh folders whose extent meets this one's, with their rough-cut map files for the rules. */
@@ -1335,6 +1329,7 @@ export = function plugin(app: SkApp): SignalKPlugin {
     if (!config) return;
     // Managed chart meshes: read the catalogue, download the ticked ones, drop the rest; daily thereafter. Not awaited.
     meshes.configure(
+      config.mesh.format,
       config.mesh.catalogUrl,
       config.mesh.downloads,
       config.mesh.storeDir,
@@ -1625,16 +1620,16 @@ export = function plugin(app: SkApp): SignalKPlugin {
         void rebuildRoughCuts();
         return roughCutStatus();
       },
-      // A mesh action from the panel: the download list changes in the plugin's own options (saved, no
-      // restart), the manager takes the new list, and a pass runs. The answer carries the list so the
-      // panel's form does not put an old one back on its next Save.
+      // A mesh action from the panel: the download list of the mesh format in use changes in the plugin's own
+      // options (saved, no restart), the manager takes the new list, and a pass runs. The answer carries the list
+      // and where its format keeps its settings, so the panel's form does not put an old one back on its next Save.
       meshAction: async (name, action) => {
         if (!config || !pluginOptions || stopped) throw new NotStartedError();
         const list = new Set(config.mesh.downloads);
         if (action === 'remove' || action === 'cancel') list.delete(name);
         else list.add(name);
         const downloads = [...list];
-        const next: PluginConfig = { ...pluginOptions, mesh: { ...(pluginOptions.mesh ?? {}), downloads } };
+        const next: PluginConfig = { ...pluginOptions, mesh: meshWithDownloads(pluginOptions.mesh, config.mesh.format, downloads) };
         if (app.savePluginOptions)
           await new Promise<void>((resolve, reject) => app.savePluginOptions!(next, err => (err ? reject(err) : resolve())));
         // Only once the options are saved: a failed save leaves no request behind for a later pass to act on.
@@ -1645,7 +1640,12 @@ export = function plugin(app: SkApp): SignalKPlugin {
         if (action === 'download' || action === 'update') meshes.request(name);
         if (action === 'cancel') meshes.cancel(name);
         await meshes.refresh();
-        return { downloads, ...meshes.status(), rough_cut: roughCutStatus() };
+        return {
+          downloads,
+          downloads_settings_path: meshSettingsPath(config.mesh.format),
+          ...meshes.status(),
+          rough_cut: roughCutStatus(),
+        };
       },
       noteTileRequest: (z, x, y) => prebuilder?.noteRequest(z, x, y),
       publicDir,

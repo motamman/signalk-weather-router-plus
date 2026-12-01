@@ -1,0 +1,105 @@
+/**
+ * The two tile formats the mesh reader takes (store.ts MESH_FORMATS), named by index.json's version: a version 2 mesh
+ * is read through its eight shared columns to the same triangles as its version 1 twin and routed alike; it has no
+ * tile without chart data, so none is looked for or left out; a version this code does not read, a tile of the other
+ * format than its index, and a tile of the wrong size are refused.
+ * Fixture: two 1° tiles side by side (fixture.ts writeGridMesh), written in either format.
+ */
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { writeGridMesh } from './fixture';
+import { meshRoute } from './route';
+import { MESH_FORMATS, meshTileFormat, MeshStore, NOCHART_FILE, NO_VALUE } from './store';
+
+const RULES = { draughtM: 2, airDraftM: 18, motorSpeedMs: 1 };
+const BOX = { west: 0, south: 0, east: 2, north: 1 };
+
+/** A two-tile mesh in each format, the same cells; the folders are removed afterwards. */
+function withTwins(cells: { i: number; j: number; depth?: number }[], fn: (v1: string, v2: string) => void): void {
+  const v1 = writeGridMesh(fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-format1-')), cells, 0, 1);
+  const v2 = writeGridMesh(fs.mkdtempSync(path.join(os.tmpdir(), 'mesh-format2-')), cells, 0, 2);
+  try {
+    fn(v1, v2);
+  } finally {
+    for (const d of [v1, v2]) fs.rmSync(d, { recursive: true, force: true });
+  }
+}
+
+test('the formats: a tile holds 80 bytes a triangle in version 1 and 122 in version 2; another version is none', () => {
+  assert.deepEqual(
+    [1, 2].map(v => [MESH_FORMATS[v].magic, MESH_FORMATS[v].triangleBytes]),
+    [
+      ['WRPMESH1', 80],
+      ['WRPMESH2', 122],
+    ]
+  );
+  for (const v of [0, 3, '2', 'constructor', undefined, null]) assert.equal(meshTileFormat(v), undefined, String(v));
+  withTwins([{ i: 0, j: 0 }], (v1, v2) => {
+    assert.equal(fs.statSync(path.join(v1, 't_0_0.bin')).size, 32 + 2 * 80);
+    assert.equal(fs.statSync(path.join(v2, 't_0_0.bin')).size, 32 + 2 * 122);
+  });
+});
+
+test('a version 2 mesh is read to the same triangles as its version 1 twin, and routed alike', () => {
+  withTwins(
+    [
+      { i: 0, j: 0, depth: 12 },
+      { i: 1, j: 0, depth: 7 },
+    ],
+    (v1, v2) => {
+      const a = MeshStore.open(v1).load(BOX);
+      const b = MeshStore.open(v2).load(BOX);
+      assert.equal(b.n, 4);
+      for (const k of ['x', 'y', 'neighbours', 'rev', 'mult', 'depth', 'clear', 'hazv', 'flags'] as const)
+        assert.deepEqual([...b[k]], [...a[k]], k);
+      const r1 = meshRoute(MeshStore.open(v1), [0.25, 0.25], [1.75, 0.75], RULES);
+      const r2 = meshRoute(MeshStore.open(v2), [0.25, 0.25], [1.75, 0.75], RULES);
+      assert.ok(r1.ok && r2.ok, JSON.stringify([r1, r2]));
+      // The route itself (its stats carry timings, which differ from run to run).
+      for (const k of ['path', 'widths', 'lengthM', 'costS', 'endTri'] as const) assert.deepEqual(r2[k], r1[k], k);
+    }
+  );
+});
+
+test('a version 2 mesh has no tile without chart data: none is looked for, none is left out', () => {
+  withTwins(
+    [
+      { i: 0, j: 0 },
+      { i: 1, j: 0, depth: NO_VALUE },
+    ],
+    (v1, v2) => {
+      // The version 1 twin leaves its tile of unknown depth out and keeps the set beside index.json (nochart.test.ts).
+      assert.equal(MeshStore.open(v1).tilesWithoutCharts, 1);
+      assert.ok(fs.existsSync(path.join(v1, NOCHART_FILE)));
+      const store = MeshStore.open(v2);
+      assert.equal(store.tilesWithoutCharts, 0);
+      assert.equal(store.index.tiles.length, 2);
+      assert.ok(store.covers(1.5, 0.5));
+      assert.ok(!fs.existsSync(path.join(v2, NOCHART_FILE)), 'nothing is written into a version 2 folder');
+      // The side facing the tile of unknown depth keeps its neighbour.
+      assert.notEqual(store.load(BOX).neighbours[1], -1);
+    }
+  );
+});
+
+test('refused: an index version this code does not read, a tile of the other format, a tile of the wrong size', () => {
+  withTwins([{ i: 0, j: 0 }], (v1, v2) => {
+    const reindex = (dir: string, version: number): void => {
+      const file = path.join(dir, 'index.json');
+      fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), version }));
+    };
+    // A version 2 tile cut short by one byte.
+    const tile = path.join(v2, 't_0_0.bin');
+    fs.writeFileSync(tile, fs.readFileSync(tile).subarray(0, 32 + 2 * 122 - 1));
+    assert.throws(() => MeshStore.open(v2).load(BOX), /mesh tile t_0_0\.bin: 275 bytes, expected 276/);
+    // Version 1 tiles under an index that says version 2.
+    reindex(v1, 2);
+    assert.throws(() => MeshStore.open(v1).load(BOX), /mesh tile t_0_0\.bin: bad magic/);
+    reindex(v1, 3);
+    assert.throws(() => MeshStore.open(v1), /index version 3, this plugin reads versions 1 and 2/);
+  });
+});

@@ -72,7 +72,7 @@ import type { MeshLegTask } from '../meshlegtask';
 import { regionalRunsFor } from './regionalwind';
 import { smocSettings } from './currents';
 import type { ArcoLayout, ArcoResolution } from '../../data/arco';
-import { localMeshes, meshesToOpen, readyMeshDirs } from '../meshes';
+import { meshesInUse } from '../meshes';
 import { beamFor, DEFAULT_SEARCH } from '../../engine/search/presets';
 import { ENSEMBLE_OPTIONAL_PARAMS, ENSEMBLE_PARAMS, ENSEMBLES, type EnsembleModelId } from '../../data/ecmwf';
 import { type DecodedRun, openDecodedRun } from '../../data/decoded';
@@ -86,8 +86,10 @@ export type OpenMesh = { name: string; dir: string; store: MeshStore };
  * The chart meshes for this route: the downloaded ones with a complete
  * marker under the store directory (plugin/meshes.ts; a multi-cluster mesh
  * is one store per cluster) and the folder configured by hand (where the
- * two share a name, the newer copy: meshes.ts meshesToOpen). Only each
- * mesh's index (one small JSON) is read here.
+ * two share a name, the newer copy: meshes.ts meshesToOpen), all of the
+ * mesh format in use (meshes.ts meshesInUse: a folder mesh of another
+ * format is left out, with a warning). Only each mesh's index (one small
+ * JSON) is read here.
  */
 function openMeshes(cfg: ResolvedConfig, progress: (m: string) => void): OpenMesh[] {
   const stores: OpenMesh[] = [];
@@ -100,9 +102,9 @@ function openMeshes(cfg: ResolvedConfig, progress: (m: string) => void): OpenMes
   };
   // Downloaded meshes first, then the folder managed by hand (one mesh, or a folder of them); the same
   // Use switch applies to both, and where the two share a name only the newer copy is opened.
-  const downloaded = cfg.mesh.storeDir ? readyMeshDirs(cfg.mesh.storeDir) : [];
-  for (const m of meshesToOpen(downloaded, localMeshes(cfg.meshDir), cfg.mesh.disabled, cfg.mesh.preferLocal, cfg.mesh.preferDownload))
-    for (const d of m.dirs) open(m.name, d);
+  const use = meshesInUse(cfg.mesh, cfg.meshDir);
+  for (const m of use.unused) progress(`WARNING: chart mesh ${m.name} not used: ${m.why}`);
+  for (const m of use.open) for (const d of m.dirs) open(m.name, d);
   return stores;
 }
 

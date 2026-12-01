@@ -1262,6 +1262,42 @@ archive and the unpacked mesh with a tenth to spare (07CGD: about 5.7 GB
 from scratch). A leg is covered when one downloaded mesh (or the
 `meshDir` folder) holds its points, and that mesh is used; a leg whose ends
 lie in two meshes uses both (above).
+
+**Mesh format (version 1 or version 2).** Two mesh formats are published,
+and the plugin configuration's *Chart meshes → Mesh format*
+(`mesh.format`: `v1`, the default, or `v2`) says which one is in use.
+Everything above describes version 1 (`WRPMESH1` tiles, `index.json`
+version 1). Each format has its own catalogue, download list and folder:
+version 2 is listed by `…/US-ENC/charts/mesh-v2/mesh/index.json` (or
+`mesh.formats.v2.catalogUrl`), its downloads are named in
+`mesh.formats.v2.downloads` and kept in `<data dir>/mesh-v2/`, beside
+version 1's `<data dir>/mesh/`.
+Choosing the other format therefore downloads nothing until Download is
+pressed, and deletes nothing: the other format's copies stay on disk,
+unopened. Only meshes of the format in use are opened. A catalogue row
+says which format it is (`format.index_version`); one of the other
+format, or one that does not say, is set aside on its row and not
+downloaded. A mesh on disk is compared with the setting by the version
+its own `index.json` carries, a downloaded copy and one in the `meshDir`
+folder alike: one of the other format is left out, and so is one whose
+`index.json` cannot be read or carries no version number, with what
+reading it found as the reason; each route's log has a
+`WARNING: chart mesh … not used` line for it. The panel says why on
+the row of such a downloaded copy, and lists such a folder mesh under the
+table. The Use switch
+and the downloaded / my folder choice go by mesh name, whichever format
+is in use.
+
+**Version 2 is for trials only.** A version 2 mesh (`WRPMESH2` tiles,
+`index.json` version 2) holds charted water only, so no tile without
+chart data is looked for in it, and it carries rocks, wrecks,
+obstructions, marks, bridges and cables as marks on the sides and corners
+of its triangles. This version of the plugin reads the eight triangle
+columns the two formats share and not those marks, so a route on a
+version 2 mesh can pass over a charted rock or wreck. What it has been
+checked on: small meshes written in both formats by the unit tests; not a
+published version 2 mesh on the test box.
+
 The job log says what the mesh did ("chart mesh: …") and the summary's
 `mesh` is true when any leg used it. When a mesh meets the route, the
 summary's `depth_checked` is true and `legs_detail` gives, per leg, what
@@ -1719,6 +1755,8 @@ React and needs no build step for it.
 |---|---|
 | `landShapefiles` | comma-separated absolute paths; blank = download GSHHG 2.3.7 full-resolution levels 1–4 once (see [Install](#install)) |
 | `polarSource` | `auto` (default: detect active Polar Management polar, else local fallback), `files` (prefer local default), or `signalk` (compatibility alias for auto) |
+| `mesh.format` | the mesh format in use: `v1` (default; `WRPMESH1`) or `v2` (`WRPMESH2`, for trials only: its marks for rocks, wrecks, obstructions, marks, bridges and cables are not read). Each format has its own catalogue, download list and folder; the rows below are version 1's. See [Chart mesh](#chart-mesh-charted-depths-and-obstructions) |
+| `mesh.formats.v2.catalogUrl`, `mesh.formats.v2.downloads` | the version 2 format's catalogue (blank = the US-ENC version 2 catalogue on R2, `charts/mesh-v2/mesh/index.json`) and download list, read only while `mesh.format` is `v2`; its meshes are unpacked into `<data dir>/mesh-v2/<name>/` |
 | `mesh.catalogUrl` | the `index.json` listing the published meshes (the s57Work build's `charts/mesh/index.json`); blank = the US-ENC catalogue on R2 |
 | `mesh.downloads` | names from the catalogue (`01CGD`, `07CGD`, …) ticked in the plugin panel; each is downloaded as its archive and unpacked into `<data dir>/mesh/<name>/` and kept current (the catalogue is read at start, daily, and on the panel's "Read the catalogue now" button; a newer `build_date` is downloaded again and swapped in); an unticked mesh is deleted. `/api/meshes` and `/api/status` `meshes` list every mesh with its state |
 | `mesh.disabled` | downloaded meshes switched off for routing (kept on disk); the panel's *Use* tick |
@@ -2745,7 +2783,7 @@ Plugin, forecast, currents, tides and queue status. Access: readonly.
 | `jobs` | `{running: id or null, queued, total}`, or null before start |
 | `windows`, `ensemble_sets` | `{running}`: departure windows and ensemble sets computing, or null before start |
 | `ensembles` | each ensemble chosen in the plugin config: `{model, name, cycle, members, bytes, loading, error, checkedAt}`; `cycle` (ISO) and `members`: the cycle in use and its members on disk; `bytes`: on disk, null when its folders could not be read (the log says why); `loading`: a pass under way; `error`: why the last pass could not get or use the cycle. Empty when ensembles are off |
-| `config_choices` | what the plugin config offers, for the configuration panel: `{mirrors: [{id, label}], mirror_default, ensembles: [{id, name}], ensemble_members, ensemble_defaults: {enabled, models, members}, ensemble_note}` |
+| `config_choices` | what the plugin config offers, for the configuration panel: `{mirrors: [{id, label}], mirror_default, ensembles: [{id, name}], ensemble_members, ensemble_defaults: {enabled, models, members}, ensemble_note, mesh_formats: [{id, label, settings_path}], mesh_format_default, mesh_format_note}` (`settings_path`: the keys from the plugin config's `mesh` object to that format's own `catalogUrl` and `downloads`: none for version 1, `formats`, `v2` for version 2) |
 | `vessel`, `polar`, `router`, `land`, `harmonic_dir`, `extra_fields` | the resolved configuration: vessel parameters (internal camelCase names; `draughtM` and `airDraftM` are Signal K's `design.draft.maximum` and `design.airHeight`, null when unset), default polar file, default open-water router, coastline shapefiles, tidal-harmonic directory, extra fields on/off |
 
 `forecast` fields: `cycle`, `valid_from`, `valid_to`, `steps` (number of

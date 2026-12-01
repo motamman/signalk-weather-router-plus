@@ -69,6 +69,30 @@ var signalk_weather_router_plus = (function () {
       onKeyDown: function (e) { if (e.key === 'Enter') commit(); } });
   }
 
+  // The mesh format chosen in the form: the entry of the plugin's own list (the status's config_choices.mesh_formats:
+  // a format's id, its label, and settings_path, the keys from the configuration's mesh object to that format's own
+  // catalogUrl and downloads) for the configuration's mesh.format, or for the plugin's default when the configuration
+  // names none. null when it names one the plugin does not offer (the plugin refuses that at start; the select then
+  // shows none chosen).
+  function meshFormatChosen(choices, configured) {
+    var id = configured === undefined ? choices.mesh_format_default : configured;
+    for (var i = 0; i < choices.mesh_formats.length; i++) if (choices.mesh_formats[i].id === id) return choices.mesh_formats[i];
+    return null;
+  }
+
+  // The form's configuration with a download list the plugin now keeps written into it, where the format it is the
+  // list of keeps its settings (that format's settings_path), so a later Save does not put an old list back.
+  function withMeshDownloads(cfg, settingsPath, downloads) {
+    var n = JSON.parse(JSON.stringify(cfg));
+    var o = n.mesh = n.mesh || {};
+    for (var i = 0; i < settingsPath.length; i++) {
+      if (!o[settingsPath[i]] || typeof o[settingsPath[i]] !== 'object') o[settingsPath[i]] = {};
+      o = o[settingsPath[i]];
+    }
+    o.downloads = downloads;
+    return n;
+  }
+
   /**
    * The plugin's configuration panel in the Signal K Admin UI: the configuration's fields, quantities shown and edited
    * in the Signal K user's units, saved with `props.save`.
@@ -206,7 +230,8 @@ var signalk_weather_router_plus = (function () {
         })
         .then(function (m) {
           if (m && m.meshes) setMeshes(m);
-          if (m && Array.isArray(m.downloads)) setCfg(function (c) { var n = JSON.parse(JSON.stringify(c)); n.mesh = n.mesh || {}; n.mesh.downloads = m.downloads; return n; });
+          // The answer carries the list and where its format keeps its settings (downloads_settings_path).
+          if (m && Array.isArray(m.downloads)) setCfg(function (c) { return withMeshDownloads(c, m.downloads_settings_path, m.downloads); });
         })
         .catch(function (e) { setMeshMsg(name + ': ' + e.message); })
         .then(function () { setActing(null); });
@@ -420,13 +445,36 @@ var signalk_weather_router_plus = (function () {
       h('button', { type: 'button', className: 'btn btn-outline-secondary btn-sm', disabled: !!(rc && rc.running) || acting !== null, onClick: rebuildRoughCuts },
         rc && rc.running ? 'Building…' : 'Rebuild rough cuts'),
       rcNote ? h('small', { className: rc && rc.error ? 'text-danger' : 'text-muted' }, rcNote) : null);
+    // The mesh format: what the plugin offers (config.ts, sent in the status; not shown until the status answers), the
+    // one chosen in the form, and the one the plugin runs with now (the list below is that one's until Save).
+    var meshChoices = status && status.config_choices ? status.config_choices : null;
+    var meshFormat = meshChoices ? meshFormatChosen(meshChoices, get(['mesh', 'format'], undefined)) : null;
+    var meshFormatRunning = meshChoices && meshes ? meshFormatChosen(meshChoices, meshes.format) : null;
+    var meshFormatRow = meshChoices ? row('Mesh format',
+      h('select', { className: 'form-select form-control', style: { maxWidth: 320 }, value: meshFormat ? meshFormat.id : '',
+        onChange: function (e) { set(['mesh', 'format'], e.target.value); } },
+        meshFormat ? null : h('option', { value: '', disabled: true }, 'not a format this plugin offers'),
+        meshChoices.mesh_formats.map(function (f) { return h('option', { key: f.id, value: f.id }, f.label); })),
+      meshChoices.mesh_format_note) : null;
+    var meshFormatPending = meshFormat && meshFormatRunning && meshFormat.id !== meshFormatRunning.id
+      ? h('div', { className: 'small text-danger mb-2' }, 'The list below is still the ' + meshFormatRunning.label + ' one: the mesh format changes on Save.')
+      : null;
+    var localUnused = meshes && Array.isArray(meshes.local_unused) ? meshes.local_unused : [];
+    var localUnusedNote = localUnused.length
+      ? h('div', { className: 'small mb-2' }, localUnused.map(function (u) {
+          return h('div', { key: u.dir }, statusDot('warn', 'In your folder, not used: ' + u.name + ' (' + u.dir + '): ' + u.why + '.'));
+        }))
+      : null;
     var meshSection = card('Chart meshes',
       'Routing on charted water (depths, clearances, hazards) needs a navigation mesh of the area. Download the US Coast Guard districts you sail in; each is kept current.',
+      meshFormatRow,
+      meshFormatPending,
       h('div', { className: 'mb-2 d-flex align-items-center flex-wrap gap-2' },
         h('button', { type: 'button', className: 'btn btn-outline-secondary btn-sm', disabled: catalogReading || acting !== null, onClick: refreshCatalog },
           catalogReading ? 'Checking…' : 'Check for updates'),
         h('small', { className: 'text-muted' }, catalogNote + ' Checked by itself at start and once a day.')),
       meshTable,
+      localUnusedNote,
       roughCutRow,
       meshMsg ? h('div', { className: 'text-danger small mb-2' }, meshMsg) : null,
       h('p', { className: 'small text-muted' },
@@ -438,7 +486,8 @@ var signalk_weather_router_plus = (function () {
         h('b', null, 'downloaded / my folder'), ' picks the copy the router uses. Use and that choice apply on Save. ',
         h('b', null, 'Rebuild rough cuts'), ' redoes the map of the water each mesh gives the router to find a long leg\'s way (built by itself after each download, and by a route that needs one).'),
       fold('Catalogue address and your own folder',
-        row('Catalogue', text(['mesh', 'catalogUrl'], 'blank = the US-ENC catalogue on R2'), 'The index.json listing the published meshes.'),
+        meshFormat ? row('Catalogue', text(['mesh'].concat(meshFormat.settings_path, ['catalogUrl']), 'blank = the US-ENC catalogue on R2'),
+          'The index.json listing the published meshes of the chosen mesh format (' + meshFormat.label + '); each format keeps its own address.') : null,
         row('Local mesh folder', text(['meshDir'], 'blank = none'),
           'A folder holding one mesh (index.json and its tiles) or several mesh folders, managed by you and used beside the downloaded ones.')));
 

@@ -16,6 +16,10 @@ import {
   describeMesh,
   localMeshes,
   localWins,
+  ofFormat,
+  MESH_FORMAT_CHOICES,
+  meshesInUse,
+  type MeshFormatChoice,
   meshArchiveTop,
   meshArchiveUrl,
   meshClusterDirs,
@@ -125,32 +129,54 @@ function serve(
   });
 }
 
-/** Publish mesh `name` (default 01CGD) as its archive and list it in the catalogue (beside meshes already listed). */
-function publish(root: string, buildDate: string, tileBytes: number, fill = 7, opts: { name?: string; omit?: string } = {}): void {
+/**
+ * Where each mesh format is published under a server's root, as R2 has it: the catalogue, and the folder its archives
+ * lie in (the catalogue's parent folder).
+ */
+const PUBLISHED = {
+  v1: { catalog: 'charts/mesh/index.json', archives: 'charts' },
+  v2: { catalog: 'charts/mesh-v2/mesh/index.json', archives: 'charts/mesh-v2' },
+} satisfies Record<MeshFormatChoice, { catalog: string; archives: string }>;
+
+/**
+ * Publish mesh `name` (default 01CGD) as its archive and list it in the catalogue (beside meshes already listed), in
+ * the layout of mesh format `format` (default the version 1 one); `indexVersion` is what the entry and the mesh's
+ * index say they are (default that format's).
+ */
+function publish(
+  root: string,
+  buildDate: string,
+  tileBytes: number,
+  fill = 7,
+  opts: { name?: string; omit?: string; format?: MeshFormatChoice; indexVersion?: number } = {}
+): void {
   const name = opts.name ?? '01CGD';
+  const where = PUBLISHED[opts.format ?? 'v1'];
+  const version = opts.indexVersion ?? MESH_FORMAT_CHOICES[opts.format ?? 'v1'].indexVersion;
   const tiles = [
     { i: 1, j: 2, file: 'mesh_001_002.bin', first: 0, n: 1, bbox: [0, 0, 1, 1] },
     { i: 2, j: 2, file: 'mesh_002_002.bin', first: 1, n: 1, bbox: [1, 0, 2, 1] },
   ];
   const top = `${name}_mesh`;
-  const index = JSON.stringify({ version: 1, west: 0, south: 0, east: 2, north: 1, tileDeg: 1, xScale: 1, triangles: 2, tiles });
+  const index = JSON.stringify({ version, west: 0, south: 0, east: 2, north: 1, tileDeg: 1, xScale: 1, triangles: 2, tiles });
   const tar = tarOf([
     { name: top },
     ...tiles.filter(t => t.file !== opts.omit).map(t => ({ name: `${top}/${t.file}`, data: Buffer.alloc(tileBytes, fill) })),
     { name: `${top}/index.json`, data: Buffer.from(index) },
   ]);
-  fs.mkdirSync(path.join(root, 'charts', 'mesh'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'charts', `${top}.tar.zst`), zstd(tar));
+  const catFile = path.join(root, where.catalog);
+  fs.mkdirSync(path.dirname(catFile), { recursive: true });
+  fs.writeFileSync(path.join(root, where.archives, `${top}.tar.zst`), zstd(tar));
   const entry = {
     ...ENTRY,
     name,
     dir: `mesh/${name}/`,
     archive: `${top}.tar.zst`,
     build_date: buildDate,
+    format: { ...ENTRY.format, magic: `WRPMESH${version}`, index_version: version },
     bytes: 2 * tileBytes,
     triangles: 2,
   };
-  const catFile = path.join(root, 'charts', 'mesh', 'index.json');
   let meshes: CatalogMesh[] = [];
   try {
     meshes = (JSON.parse(fs.readFileSync(catFile, 'utf8')) as { meshes: CatalogMesh[] }).meshes.filter(m => m.name !== name);
@@ -168,7 +194,7 @@ test('MeshManager: downloads a ticked mesh, marks it ready, re-downloads a newer
   const logs: string[] = [];
   const mgr = new MeshManager(m => logs.push(m));
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     await mgr.reconcile();
     const st = mgr.status();
     const row = st.meshes.find(r => r.name === '01CGD')!;
@@ -200,14 +226,14 @@ test('MeshManager: downloads a ticked mesh, marks it ready, re-downloads a newer
     // Unticked: removed, a leftover .old folder and a download's working folder too.
     fs.mkdirSync(path.join(store, '01CGD.old'));
     fs.mkdirSync(work);
-    mgr.configure(url + 'charts/mesh/index.json', [], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', [], store);
     await mgr.reconcile();
     assert.ok(!fs.existsSync(path.join(store, '01CGD')));
     assert.ok(!fs.existsSync(path.join(store, '01CGD.old')));
     assert.ok(!fs.existsSync(work));
     assert.equal(mgr.status().meshes.find(r => r.name === '01CGD')!.state, 'absent');
     // A ticked name the catalogue lacks is reported, not fetched.
-    mgr.configure(url + 'charts/mesh/index.json', ['99CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['99CGD'], store);
     await mgr.reconcile();
     const bad = mgr.status().meshes.find(r => r.name === '99CGD')!;
     assert.equal(bad.state, 'error');
@@ -221,21 +247,21 @@ test('MeshManager: downloads a ticked mesh, marks it ready, re-downloads a newer
 });
 
 test('catalogEntryProblem: every field the plugin reads is checked', () => {
-  assert.equal(catalogEntryProblem(ENTRY), null);
+  assert.equal(catalogEntryProblem(ENTRY, 'v1'), null);
   const { archive: _a, ...noArchive } = ENTRY;
-  assert.match(catalogEntryProblem(noArchive)!, /no archive/);
-  assert.match(catalogEntryProblem({ ...ENTRY, archive: '01CGD_mesh.zip' })!, /not a \.tar\.zst/);
+  assert.match(catalogEntryProblem(noArchive, 'v1')!, /no archive/);
+  assert.match(catalogEntryProblem({ ...ENTRY, archive: '01CGD_mesh.zip' }, 'v1')!, /not a \.tar\.zst/);
   // A bare file name only: no URL to another address, no path out of the catalogue's folder.
   for (const archive of ['http://127.0.0.1:8080/x.tar.zst', '../private/x.tar.zst', 'sub/x.tar.zst', '/etc/x.tar.zst', '.x.tar.zst'])
-    assert.match(catalogEntryProblem({ ...ENTRY, archive })!, /no path or URL/, archive);
-  assert.equal(catalogEntryProblem({ ...ENTRY, archive: '14CGD_mesh.v2.tar.zst' }), null);
-  assert.match(catalogEntryProblem({ ...ENTRY, name: '../x' })!, /not letters, digits/);
-  assert.match(catalogEntryProblem({ ...ENTRY, build_date: 'soon' })!, /build_date/);
-  assert.match(catalogEntryProblem({ ...ENTRY, bytes: '2 GB' })!, /bytes/);
-  assert.match(catalogEntryProblem({ ...ENTRY, clusters: [] })!, /no clusters/);
-  assert.match(catalogEntryProblem({ ...ENTRY, clusters: [{ dir: '.', box: [1, 2, 3] }] })!, /valid box/);
-  assert.equal(catalogEntryProblem({ ...ENTRY, chart_build_date: null }), null);
-  assert.match(catalogEntryProblem(null)!, /not an object/);
+    assert.match(catalogEntryProblem({ ...ENTRY, archive }, 'v1')!, /no path or URL/, archive);
+  assert.equal(catalogEntryProblem({ ...ENTRY, archive: '14CGD_mesh.v2.tar.zst' }, 'v1'), null);
+  assert.match(catalogEntryProblem({ ...ENTRY, name: '../x' }, 'v1')!, /not letters, digits/);
+  assert.match(catalogEntryProblem({ ...ENTRY, build_date: 'soon' }, 'v1')!, /build_date/);
+  assert.match(catalogEntryProblem({ ...ENTRY, bytes: '2 GB' }, 'v1')!, /bytes/);
+  assert.match(catalogEntryProblem({ ...ENTRY, clusters: [] }, 'v1')!, /no clusters/);
+  assert.match(catalogEntryProblem({ ...ENTRY, clusters: [{ dir: '.', box: [1, 2, 3] }] }, 'v1')!, /valid box/);
+  assert.equal(catalogEntryProblem({ ...ENTRY, chart_build_date: null }, 'v1'), null);
+  assert.match(catalogEntryProblem(null, 'v1')!, /not an object/);
 });
 
 test('MeshManager: an unusable catalogue row is set aside with its reason; the status still answers; the good rows download', async () => {
@@ -252,7 +278,7 @@ test('MeshManager: an unusable catalogue row is set aside with its reason; the s
   const logs: string[] = [];
   const mgr = new MeshManager(m => logs.push(m));
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD', '05CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD', '05CGD'], store);
     await mgr.reconcile();
     const st = mgr.status();
     assert.equal(st.catalog_error, null, 'the catalogue itself was read');
@@ -287,7 +313,7 @@ for (const order of ['unusable row first', 'unusable row after'] as const) {
     const { url, close } = await serve(root);
     const mgr = new MeshManager(() => {});
     try {
-      mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+      mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
       await mgr.reconcile();
       const row = mgr.status().meshes.find(r => r.name === '01CGD')!;
       assert.equal(row.state, 'ready', JSON.stringify(row));
@@ -352,7 +378,7 @@ test('MeshManager.refresh: a catalogue that appears after start is listed on ref
   const { url, close } = await serve(root);
   const mgr = new MeshManager(() => {});
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     await mgr.reconcile();
     assert.equal(mgr.status().catalog_error, 'HTTP 404');
     assert.equal(mgr.status().meshes.find(r => r.name === '01CGD')!.state, 'absent'); // ticked, no catalogue to fetch it from
@@ -383,7 +409,7 @@ test('MeshManager.refresh: during a pass that is downloading, answers after the 
   const { url, close } = await serve(root, () => held);
   const mgr = new MeshManager(() => {});
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     const pass = mgr.reconcile(); // reads the catalogue, then stalls on the first tile
     while (mgr.status().meshes.find(r => r.name === '01CGD')?.state !== 'downloading') await new Promise(r => setTimeout(r, 20));
     const timeout = new Promise<'timeout'>(r => setTimeout(() => r('timeout'), 5000));
@@ -414,7 +440,7 @@ test('MeshManager.refresh: during a pass whose catalogue read is still in flight
   const { url, close } = await serve(root, undefined, () => held, hits);
   const mgr = new MeshManager(() => {});
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     const pass = mgr.reconcile(); // its catalogue read stalls on the server
     while (hits.catalog < 1) await new Promise(r => setTimeout(r, 20));
     let refreshed = false;
@@ -515,7 +541,7 @@ test('MeshManager: a local mesh of the same name stops the download only when it
   try {
     // Local newer than the catalogue: no download; the row routes on the local copy.
     sidecar('2026-10-09T10:10:54Z');
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
     await mgr.reconcile();
     assert.equal(readMarker(path.join(store, '01CGD')), null, 'not downloaded');
     assert.equal(row().using, 'local');
@@ -529,11 +555,11 @@ test('MeshManager: a local mesh of the same name stops the download only when it
     assert.equal(row().state, 'ready');
     assert.deepEqual([row().using, row().using_why, row().copy_choice], ['download', 'newer', 'auto'], 'the download is newer');
     // The owner's choice: the folder's copy, whatever the dates; the row says so.
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store, [], mine, ['01CGD']);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store, [], mine, ['01CGD']);
     assert.deepEqual([row().using, row().using_why, row().copy_choice], ['local', 'choice', 'local']);
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store, [], mine, [], ['01CGD']);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store, [], mine, [], ['01CGD']);
     assert.deepEqual([row().using, row().using_why, row().copy_choice], ['download', 'choice', 'download']);
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
     assert.equal(row().using, 'download');
     // A local folder without a date never stops a download nor wins.
     fs.rmSync(path.join(store, '01CGD'), { recursive: true, force: true });
@@ -558,7 +584,7 @@ test('MeshManager: redownload fetches the current build afresh; cancel stops a r
   const { url, close } = await serve(root);
   const mgr = new MeshManager(() => {});
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     await mgr.reconcile();
     assert.equal(mgr.status().meshes.find(r => r.name === '01CGD')!.state, 'ready');
     // The published files change under the same build (a corrupt or repaired tile, same size): a plain pass keeps the copy...
@@ -578,12 +604,12 @@ test('MeshManager: redownload fetches the current build afresh; cancel stops a r
       JSON.stringify({ version: 1, west: 0, south: 0, east: 2, north: 1, tileDeg: 1, xScale: 1, triangles: 2, tiles: [] })
     );
     fs.writeFileSync(path.join(mine, '01CGD_mesh.json'), JSON.stringify({ build_date: '2026-10-11T00:00:00Z' }));
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
     publish(root, '2026-10-10T00:00:00Z', 900, 7);
     mgr.redownload('01CGD');
     await mgr.reconcile();
     assert.equal(fs.readFileSync(path.join(store, '01CGD', 'mesh_001_002.bin'))[0], 7, 'fetched despite the newer folder copy');
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     // ...and a fresh request that fails (a tile the index lists missing from the archive) stands until a pass succeeds.
     publish(root, '2026-10-10T00:00:00Z', 900, 8, { omit: 'mesh_002_002.bin' });
     mgr.redownload('01CGD');
@@ -623,7 +649,7 @@ test('MeshManager: a list change while the loop is downloading is applied by one
     assert.ok(ok(), what);
   };
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     mgr.run();
     await until(() => mgr.status().meshes.some(r => r.name === '01CGD' && r.state === 'downloading'), 'the loop is downloading');
     // The panel removes the mesh while that download runs: the list changes, the refresh joins the running pass.
@@ -658,7 +684,7 @@ test('MeshManager: Download or Update pressed fetches past a newer copy in the f
   const { url, close } = await serve(root);
   const mgr = new MeshManager(() => {});
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store, [], mine);
     await mgr.reconcile();
     assert.equal(readMarker(path.join(store, '01CGD')), null, 'the daily pass leaves a newer folder copy alone');
     mgr.request('01CGD'); // the panel's Download
@@ -689,7 +715,7 @@ test('MeshManager: two meshes download at the same time, a third waits for one o
       .meshes.filter(r => r.state === 'downloading')
       .map(r => r.name);
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD', '05CGD', '07CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD', '05CGD', '07CGD'], store);
     const pass = mgr.reconcile();
     for (let i = 0; i < 200 && downloading().length < 2; i++) await new Promise(r => setTimeout(r, 25));
     await new Promise(r => setTimeout(r, 100));
@@ -723,7 +749,7 @@ test('MeshManager: a Download again pressed while that mesh is downloading is ke
   const { url, close } = await serve(root, () => (++holds <= 2 ? gate : Promise.resolve()));
   const mgr = new MeshManager(() => {});
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     mgr.redownload('01CGD');
     const pass = mgr.reconcile(); // the fetch sits on the first tiles
     while (holds < 1) await new Promise(r => setTimeout(r, 20));
@@ -777,7 +803,7 @@ test('MeshManager.run: while the internet state holds downloads the daily pass w
     internetState('metered').state
   );
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     mgr.run();
     await new Promise(r => setTimeout(r, 50));
     assert.equal(hits.catalog, 0, 'the catalogue is not read');
@@ -808,7 +834,7 @@ test('MeshManager.run: a daily pass stops when the internet state starts holding
     internet.state
   );
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     mgr.run();
     while (archives < 1) await new Promise(r => setTimeout(r, 10));
     // Stopped at once, with no look on a timer.
@@ -851,7 +877,7 @@ test('MeshManager.run: a refresh pressed while the daily pass reads the catalogu
     internet.state
   );
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     mgr.run();
     const asked = mgr.refresh();
     await new Promise(r => setTimeout(r, 50));
@@ -891,7 +917,7 @@ test('MeshManager.run: a refresh pressed before the daily loop starts keeps its 
     internetState().state
   );
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     const asked = mgr.refresh();
     for (let i = 0; i < 200 && reads < 1; i++) await new Promise(r => setTimeout(r, 10));
     assert.equal(reads, 1, 'the refresh reads the catalogue');
@@ -931,11 +957,11 @@ test('MeshManager: a refresh still reading the catalogue configured before is no
     internetState().state
   );
   try {
-    mgr.configure(oldSrv.url + 'charts/mesh/index.json', [], store);
+    mgr.configure('v1', oldSrv.url + 'charts/mesh/index.json', [], store);
     const asked = mgr.refresh();
     for (let i = 0; i < 200 && oldHits.catalog < 1; i++) await new Promise(r => setTimeout(r, 10));
     assert.equal(oldHits.catalog, 1, 'the refresh reads the old catalogue');
-    mgr.configure(newSrv.url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', newSrv.url + 'charts/mesh/index.json', ['01CGD'], store);
     mgr.run();
     const row = (): MeshRow | undefined => mgr.status().meshes.find(r => r.name === '01CGD');
     for (let i = 0; i < 200 && row()?.state !== 'ready'; i++) await new Promise(r => setTimeout(r, 10));
@@ -968,7 +994,7 @@ test('MeshManager.run: a held pass starts as soon as the internet state clears, 
     internet.state
   );
   try {
-    mgr.configure(url + 'charts/mesh/index.json', ['01CGD'], store);
+    mgr.configure('v1', url + 'charts/mesh/index.json', ['01CGD'], store);
     mgr.run();
     await new Promise(r => setTimeout(r, 50));
     assert.equal(hits.catalog, 0, 'held');
@@ -984,5 +1010,250 @@ test('MeshManager.run: a held pass starts as soon as the internet state clears, 
     close();
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(store, { recursive: true, force: true });
+  }
+});
+
+test('catalogEntryProblem: a row says which mesh format it is, and only a row of the format in use is usable', () => {
+  const v2 = { ...ENTRY, format: { ...ENTRY.format, magic: 'WRPMESH2', index_version: 2 } };
+  assert.equal(catalogEntryProblem(ENTRY, 'v1'), null);
+  assert.equal(catalogEntryProblem(v2, 'v2'), null);
+  assert.equal(catalogEntryProblem(v2, 'v1'), 'it is index version 2 (WRPMESH2), and the Mesh format setting is Version 1 (WRPMESH1)');
+  assert.equal(catalogEntryProblem(ENTRY, 'v2'), 'it is index version 1 (WRPMESH1), and the Mesh format setting is Version 2 (WRPMESH2)');
+  assert.equal(
+    catalogEntryProblem({ ...ENTRY, format: { ...ENTRY.format, index_version: 3 } }, 'v1'),
+    'it is index version 3, and the Mesh format setting is Version 1 (WRPMESH1)'
+  );
+  const { format: _f, ...noFormat } = ENTRY;
+  for (const row of [
+    noFormat,
+    { ...ENTRY, format: null },
+    { ...ENTRY, format: { magic: 'WRPMESH1' } },
+    { ...ENTRY, format: { index_version: '1' } },
+  ])
+    assert.match(catalogEntryProblem(row, 'v1')!, /no format\.index_version/, JSON.stringify(row));
+});
+
+/** A folder of the owner's meshes: each `name` a mesh folder `<name>_mesh` whose parts' index.json carry `versions`, with a sidecar build date. */
+function ownFolder(meshes: { name: string; versions: (number | 'unreadable' | 'none')[]; build_date?: string }[]): string {
+  const mine = fs.mkdtempSync(path.join(os.tmpdir(), 'wrp-mine-'));
+  // 'unreadable': an index.json that is not JSON; 'none': one without a version number.
+  const index = (v: number | 'unreadable' | 'none'): string =>
+    v === 'unreadable'
+      ? '{'
+      : JSON.stringify({
+          ...(v === 'none' ? {} : { version: v }),
+          west: 0,
+          south: 0,
+          east: 2,
+          north: 1,
+          tileDeg: 1,
+          xScale: 1,
+          triangles: 2,
+          tiles: [],
+        });
+  for (const m of meshes) {
+    const dir = path.join(mine, `${m.name}_mesh`);
+    if (m.versions.length === 1) {
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir, 'index.json'), index(m.versions[0]));
+    } else {
+      m.versions.forEach((v, k) => {
+        fs.mkdirSync(path.join(dir, `part${k}`), { recursive: true });
+        fs.writeFileSync(path.join(dir, `part${k}`, 'index.json'), index(v));
+      });
+      fs.writeFileSync(
+        path.join(dir, 'meshes.json'),
+        JSON.stringify({ version: 1, name: m.name, meshes: m.versions.map((_v, k) => ({ dir: `part${k}` })) })
+      );
+    }
+    if (m.build_date) fs.writeFileSync(path.join(mine, `${m.name}_mesh.json`), JSON.stringify({ build_date: m.build_date }));
+  }
+  return mine;
+}
+
+test('ofFormat: a folder mesh is used when every part is of the format in use; another format, or an index that cannot be read, is left out with the reason', () => {
+  const mine = ownFolder([
+    { name: 'A1', versions: [1] },
+    { name: 'B2', versions: [2] },
+    { name: 'C12', versions: [1, 2] },
+    { name: 'D3', versions: [3] },
+    { name: 'E', versions: ['unreadable'] },
+    { name: 'F', versions: ['none'] },
+  ]);
+  try {
+    const local = localMeshes(mine);
+    assert.deepEqual(
+      local.map(m => [m.name, m.versions]),
+      [
+        ['A1', [1]],
+        ['B2', [2]],
+        ['C12', [1, 2]],
+        ['D3', [3]],
+        ['E', []],
+        ['F', []],
+      ]
+    );
+    // A mesh that cannot be read says why where its index was read: what the JSON parser said, or the missing version.
+    const [unreadable, noVersion] = [local[4].error, local[5].error];
+    assert.match(unreadable!, /JSON/);
+    assert.equal(noVersion, `${path.join(mine, 'F_mesh', 'index.json')} has no version number`);
+    assert.deepEqual(
+      local.slice(0, 4).map(m => m.error),
+      [null, null, null, null]
+    );
+    const broken = [
+      { name: 'E', dir: path.join(mine, 'E_mesh'), why: unreadable },
+      { name: 'F', dir: path.join(mine, 'F_mesh'), why: noVersion },
+    ];
+    const v1 = ofFormat(local, 'v1');
+    assert.deepEqual(
+      v1.used.map(m => m.name),
+      ['A1']
+    );
+    assert.deepEqual(v1.unused.slice(3), broken, 'left out with the reason found on reading, under either format');
+    assert.deepEqual(v1.unused.slice(0, 3), [
+      {
+        name: 'B2',
+        dir: path.join(mine, 'B2_mesh'),
+        why: 'it is index version 2 (WRPMESH2), and the Mesh format setting is Version 1 (WRPMESH1)',
+      },
+      {
+        name: 'C12',
+        dir: path.join(mine, 'C12_mesh'),
+        why: 'it is index version 1 (WRPMESH1) and index version 2 (WRPMESH2), and the Mesh format setting is Version 1 (WRPMESH1)',
+      },
+      { name: 'D3', dir: path.join(mine, 'D3_mesh'), why: 'it is index version 3, and the Mesh format setting is Version 1 (WRPMESH1)' },
+    ]);
+    const v2 = ofFormat(local, 'v2');
+    assert.deepEqual(
+      v2.used.map(m => m.name),
+      ['B2']
+    );
+    assert.deepEqual(
+      v2.unused.map(m => m.name),
+      ['A1', 'C12', 'D3', 'E', 'F']
+    );
+    assert.deepEqual(v2.unused.slice(3), broken);
+    // What a route opens: the folder meshes of the format in use; the others reported, but not one switched off.
+    const cfg = { storeDir: '', disabled: [] as string[], preferLocal: [], preferDownload: [] };
+    const use = meshesInUse({ ...cfg, format: 'v2' }, mine);
+    assert.deepEqual(
+      use.open.map(m => `${m.source}:${m.name}`),
+      ['local:B2']
+    );
+    assert.deepEqual(use.unused, v2.unused);
+    const off = meshesInUse({ ...cfg, format: 'v2', disabled: ['A1', 'B2', 'E'] }, mine);
+    assert.deepEqual([off.open.map(m => m.name), off.unused.map(m => m.name)], [[], ['C12', 'D3', 'F']]);
+    // A downloaded copy whose index cannot be read is left out the same way, with the reason found on reading it.
+    // (The store is made inside the folder so it is removed with it; it holds no mesh at its own root, so it is no folder mesh.)
+    const store = path.join(mine, 'store');
+    fs.mkdirSync(path.join(store, '07CGD'), { recursive: true });
+    fs.writeFileSync(path.join(store, '07CGD', 'index.json'), '{');
+    fs.writeFileSync(path.join(store, '07CGD', '.wrp-mesh.json'), JSON.stringify({ name: '07CGD', build_date: '2026-11-30T00:00:00Z' }));
+    const copy = meshesInUse({ ...cfg, storeDir: store, format: 'v1' }, null);
+    assert.deepEqual(copy.open, []);
+    assert.deepEqual(
+      copy.unused.map(m => [m.name, m.dir]),
+      [['07CGD', path.join(store, '07CGD')]]
+    );
+    assert.match(copy.unused[0].why, /index\.json could not be read: .*JSON/);
+    // The panel: a folder mesh that cannot be read keeps its own row, which says why; one of another format is listed
+    // apart; the copy that cannot be read says why on its row.
+    const mgr = new MeshManager(() => {});
+    mgr.configure('v1', 'http://127.0.0.1/none', ['07CGD'], store, [], mine);
+    const st = mgr.status();
+    assert.deepEqual(
+      st.meshes.map(r => [r.name, r.source, r.state, r.using]),
+      [
+        ['07CGD', 'catalog', 'error', null],
+        ['A1', 'local', 'ready', 'local'],
+        ['E', 'local', 'error', null],
+        ['F', 'local', 'error', null],
+      ]
+    );
+    assert.deepEqual(
+      st.meshes.slice(2, 4).map(r => r.error),
+      [unreadable, noVersion]
+    );
+    assert.equal(st.meshes[0].error, `the downloaded copy is not used: ${copy.unused[0].why}`);
+    assert.deepEqual(
+      st.local_unused.map(m => m.name),
+      ['B2', 'C12', 'D3']
+    );
+  } finally {
+    fs.rmSync(mine, { recursive: true, force: true });
+  }
+});
+
+test('MeshManager: with the version 2 format, the version 2 catalogue and archives are used; a row or a folder mesh of the other format is not', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wrp-meshsrv-'));
+  const store = fs.mkdtempSync(path.join(os.tmpdir(), 'wrp-meshstore-'));
+  const store1 = fs.mkdtempSync(path.join(os.tmpdir(), 'wrp-meshstore-'));
+  // The owner's folder holds a version 1 01CGD built after the published one: it would stop a version 1 download.
+  const mine = ownFolder([{ name: '01CGD', versions: [1], build_date: '2026-12-01T00:00:00Z' }]);
+  publish(root, '2026-11-30T00:00:00Z', 300, 7, { format: 'v2' });
+  // A row in the version 2 catalogue that says it is a version 1 mesh.
+  publish(root, '2026-11-30T00:00:00Z', 300, 7, { format: 'v2', name: '05CGD', indexVersion: 1 });
+  const { url, close } = await serve(root);
+  const mgr = new MeshManager(() => {});
+  const old = new MeshManager(() => {});
+  const fresh = new MeshManager(() => {});
+  const other = 'it is index version 1 (WRPMESH1), and the Mesh format setting is Version 2 (WRPMESH2)';
+  try {
+    mgr.configure('v2', url + PUBLISHED.v2.catalog, ['01CGD', '05CGD'], store, [], mine);
+    await mgr.reconcile();
+    const st = mgr.status();
+    assert.equal(st.format, 'v2');
+    assert.equal(st.catalog_error, null);
+    const row = st.meshes.find(r => r.name === '01CGD')!;
+    assert.equal(row.state, 'ready', JSON.stringify(row));
+    assert.deepEqual(
+      [row.using, row.using_why, row.local_dir],
+      ['download', 'only', null],
+      "the folder copy of the other format is not this row's"
+    );
+    assert.equal(JSON.parse(fs.readFileSync(path.join(store, '01CGD', 'index.json'), 'utf8')).version, 2, 'fetched from charts/mesh-v2/');
+    assert.deepEqual(st.local_unused, [{ name: '01CGD', dir: path.join(mine, '01CGD_mesh'), why: other }]);
+    const wrong = st.meshes.find(r => r.name === '05CGD')!;
+    assert.equal(wrong.state, 'error');
+    assert.equal(wrong.error, `the catalogue entry is unusable: ${other}; not downloaded`);
+    assert.ok(!fs.existsSync(path.join(store, '05CGD')) && !fs.existsSync(downloadWorkDir(store, '05CGD')), 'not fetched');
+    // What a route opens under each format: the version 2 download; under version 1 (its own, empty store) the folder's copy.
+    const cfg = { disabled: [], preferLocal: [], preferDownload: [] };
+    const v2 = meshesInUse({ ...cfg, storeDir: store, format: 'v2' }, mine);
+    assert.deepEqual([v2.open.map(m => `${m.source}:${m.name}`), v2.unused.map(m => m.name)], [['download:01CGD'], ['01CGD']]);
+    const v1 = meshesInUse({ ...cfg, storeDir: store1, format: 'v1' }, mine);
+    assert.deepEqual([v1.open.map(m => `${m.source}:${m.name}`), v1.unused], [['local:01CGD'], []]);
+    // The version 1 format pointed at the version 2 catalogue downloads none of its meshes.
+    old.configure('v1', url + PUBLISHED.v2.catalog, ['01CGD'], store1);
+    await old.reconcile();
+    const refused = old.status();
+    assert.equal(refused.format, 'v1');
+    assert.match(
+      refused.meshes.find(r => r.name === '01CGD')!.error!,
+      /it is index version 2 \(WRPMESH2\), and the Mesh format setting is Version 1/
+    );
+    assert.equal(readMarker(path.join(store1, '01CGD')), null, 'not downloaded');
+    assert.deepEqual(refused.local_unused, []);
+    // A downloaded copy is compared with the setting as a folder mesh is: the version 2 copy in `store`, read under
+    // the version 1 format, is not opened, and its row says why.
+    const copy = 'it is index version 2 (WRPMESH2), and the Mesh format setting is Version 1 (WRPMESH1)';
+    const misplaced = meshesInUse({ ...cfg, storeDir: store, format: 'v1' }, null);
+    assert.deepEqual(misplaced, { open: [], unused: [{ name: '01CGD', dir: path.join(store, '01CGD'), why: copy }] });
+    old.configure('v1', url + PUBLISHED.v2.catalog, ['01CGD'], store);
+    const stray = old.status().meshes.find(r => r.name === '01CGD')!;
+    assert.deepEqual([stray.state, stray.using, stray.error], ['error', null, `the catalogue entry is unusable: ${copy}; not downloaded`]);
+    // With no catalogue row for the name (the version 1 catalogue is not published on this server), the copy's own reason shows.
+    fresh.configure('v1', url + PUBLISHED.v1.catalog, ['01CGD'], store);
+    await fresh.reconcile();
+    const kept = fresh.status().meshes.find(r => r.name === '01CGD')!;
+    assert.deepEqual([kept.state, kept.using, kept.error], ['error', null, `the downloaded copy is not used: ${copy}`]);
+    assert.ok(readMarker(path.join(store, '01CGD')), 'the copy is left on disk');
+  } finally {
+    mgr.stop();
+    old.stop();
+    fresh.stop();
+    close();
+    for (const d of [root, store, store1, mine]) fs.rmSync(d, { recursive: true, force: true });
   }
 });

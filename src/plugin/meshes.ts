@@ -3,7 +3,14 @@
  * build's `charts/mesh/index.json`, on R2 by default), the ones the
  * plugin config ticks for download, and their copies on disk.
  *
- * On disk, under `<data dir>/mesh/`: one folder per mesh named as in the
+ * Two mesh formats are published, each with its own catalogue; the config's
+ * `mesh.format` says which one is in use, and that format's catalogue,
+ * download list and store folder are the ones managed here
+ * (MESH_FORMAT_CHOICES). The other format's downloads stay on disk untouched
+ * and unopened.
+ *
+ * On disk, under the format's store folder (`<data dir>/mesh/`, or
+ * `<data dir>/mesh-v2/`): one folder per mesh named as in the
  * catalogue (`01CGD`), the published mesh folder unpacked from its archive
  * (the mesh's own `index.json` — or `meshes.json` plus one sub-folder per
  * cluster — and the `.bin` tiles), plus a marker `.wrp-mesh.json` written
@@ -33,6 +40,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { MESH_FORMATS, meshTileFormat } from '../engine/mesh/store';
 import { runChildTask } from './childtask';
 import type { InternetHold } from './internet';
 import { DOWNLOAD_PROGRESS_FILE, downloadWorkDir, type MeshDownloadProgress } from './mesharchive';
@@ -109,6 +117,10 @@ export interface MeshRow {
 }
 
 export interface MeshesStatus {
+  /** The mesh format in use (the config's `mesh.format`): the catalogue, the store folder and the rows are that format's. */
+  format: MeshFormatChoice;
+  /** Meshes in the owner's folder that are not opened because they are of another format, each with the reason. */
+  local_unused: MeshUnused[];
   catalog_url: string;
   catalog_updated: string | null;
   catalog_error: string | null;
@@ -132,6 +144,126 @@ export const DISTRICT_NAMES: Record<string, string> = {
 };
 
 export const DEFAULT_MESH_CATALOG_URL = 'https://pub-281728c6a69f4f549cf0ec4e83f9fcde.r2.dev/US-ENC/charts/mesh/index.json';
+
+/**
+ * The mesh formats the plugin config's `mesh.format` chooses between, and everything that differs with the choice,
+ * in one place: the index.json version read (engine/mesh/store.ts MESH_FORMATS), the catalogue read when the config
+ * names none, the folder under the data directory the downloads are kept in, and where the config keeps that
+ * format's own settings (its catalogue URL and download list: meshSettingsPath). Each format has its own catalogue,
+ * list and folder, so choosing the other format downloads nothing and deletes nothing. One format is in use at a time:
+ * a mesh of the other one is not opened (formatProblem).
+ */
+export const MESH_FORMAT_CHOICES = {
+  v1: {
+    indexVersion: 1,
+    label: `Version 1 (${MESH_FORMATS[1].magic})`,
+    catalogUrl: DEFAULT_MESH_CATALOG_URL,
+    storeFolder: 'mesh',
+    // Every earlier version of the plugin kept this format's catalogue URL and list in `mesh` itself; they stay there.
+    settingsInMesh: true,
+  },
+  v2: {
+    indexVersion: 2,
+    label: `Version 2 (${MESH_FORMATS[2].magic})`,
+    // Published beside version 1's: `charts/mesh-v2/mesh/index.json`, its archives in `charts/mesh-v2/`.
+    catalogUrl: new URL('../mesh-v2/mesh/index.json', DEFAULT_MESH_CATALOG_URL).toString(),
+    storeFolder: 'mesh-v2',
+    settingsInMesh: false,
+  },
+} as const;
+export type MeshFormatChoice = keyof typeof MESH_FORMAT_CHOICES;
+export const MESH_FORMAT_IDS = Object.keys(MESH_FORMAT_CHOICES) as MeshFormatChoice[];
+/** The format when the config names none: the one every earlier version of the plugin read. */
+export const DEFAULT_MESH_FORMAT: MeshFormatChoice = 'v1';
+
+/** Is this a `mesh.format` the plugin offers? */
+export function isMeshFormatChoice(v: unknown): v is MeshFormatChoice {
+  return typeof v === 'string' && Object.hasOwn(MESH_FORMAT_CHOICES, v);
+}
+
+/** A format's own settings in the plugin config: the catalogue URL (blank or absent: the format's own) and the names to download. */
+export interface MeshFormatSettings {
+  catalogUrl?: string;
+  downloads?: string[];
+}
+
+/**
+ * Where the plugin config keeps a format's own settings (MeshFormatSettings), as keys from its `mesh` object: `mesh`
+ * itself for the format every earlier version stored there, `mesh.formats.<id>` for any other. The one place the
+ * path is worked out: the config's reader and writer here, its schema (config.ts) and the panel (sent in the status).
+ */
+export function meshSettingsPath(format: MeshFormatChoice): string[] {
+  return MESH_FORMAT_CHOICES[format].settingsInMesh ? [] : ['formats', format];
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/** A format's own settings as the plugin config's `mesh` object holds them; none when the config has nothing there. */
+export function meshFormatSettings(mesh: unknown, format: MeshFormatChoice): MeshFormatSettings {
+  let at: unknown = mesh;
+  for (const key of meshSettingsPath(format)) at = isObject(at) ? at[key] : undefined;
+  return isObject(at) ? (at as MeshFormatSettings) : {};
+}
+
+/** The plugin config's `mesh` object with a format's download list replaced (a copy; the rest is kept as it is). */
+export function meshWithDownloads<M extends object>(mesh: M | undefined, format: MeshFormatChoice, downloads: string[]): M {
+  const set = (at: Record<string, unknown>, path: string[]): Record<string, unknown> => {
+    if (path.length === 0) return { ...at, downloads };
+    const inner = at[path[0]];
+    return { ...at, [path[0]]: set(isObject(inner) ? inner : {}, path.slice(1)) };
+  };
+  return set({ ...mesh }, meshSettingsPath(format)) as M;
+}
+
+/** An index.json version in words, for a reason shown to the owner: its magic when this code reads it. */
+function versionText(version: number): string {
+  const magic = meshTileFormat(version)?.magic;
+  return magic ? `index version ${version} (${magic})` : `index version ${version}`;
+}
+
+/** What a mesh on disk says it is: the index.json versions its folders carry, each once, ascending; or why that could not be read. */
+export interface MeshKind {
+  versions: number[];
+  /** Why an index.json of the mesh could not be read, or carries no version number; null when every one was read. */
+  error: string | null;
+}
+
+/** The kind of the mesh in these folders (meshClusterDirs), from each folder's index.json; the first one that cannot be read is the error. */
+export function meshVersions(dirs: string[]): MeshKind {
+  const versions = new Set<number>();
+  for (const d of dirs) {
+    const file = path.join(d, 'index.json');
+    let version: unknown;
+    try {
+      version = (JSON.parse(fs.readFileSync(file, 'utf8')) as { version?: unknown }).version;
+    } catch (err) {
+      return { versions: [], error: `${file} could not be read: ${(err as Error).message}` };
+    }
+    if (typeof version !== 'number') return { versions: [], error: `${file} has no version number` };
+    versions.add(version);
+  }
+  return { versions: [...versions].sort((a, b) => a - b), error: null };
+}
+
+/**
+ * Why a mesh whose folders carry these index.json versions (meshVersions) is not opened under the format in use, or
+ * null when it is: every version it carries is that format's. The one place a mesh on disk is compared with the
+ * setting, whether it was downloaded or lies in the owner's folder.
+ */
+export function formatProblem(versions: number[], format: MeshFormatChoice): string | null {
+  const want = MESH_FORMAT_CHOICES[format];
+  if (versions.every(v => v === want.indexVersion)) return null;
+  return `it is ${versions.map(versionText).join(' and ')}, and the Mesh format setting is ${want.label}`;
+}
+
+/**
+ * Why a mesh on disk is not opened, or null when it is: its index could not be read (the reason found on reading it),
+ * or it is of another format than the one in use (formatProblem).
+ */
+export function unusedWhy(kind: MeshKind, format: MeshFormatChoice): string | null {
+  return kind.error ?? formatProblem(kind.versions, format);
+}
+
 /** The catalogue is read again this often. */
 export const CATALOG_REFRESH_MS = 24 * 3600 * 1000;
 const CATALOG_TIMEOUT_MS = 30_000;
@@ -163,9 +295,11 @@ const ARCHIVE_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,200}\.tar\.zst$/;
  * (the download's archive and build date, the panel's description from the
  * clusters, size and triangles), checked when the catalogue is read, so one
  * bad row is reported on its own mesh instead of failing the download with a
- * bare TypeError or the panel's status as a whole.
+ * bare TypeError or the panel's status as a whole. `format` is the mesh format
+ * in use: a row that says it is of another one (its `format.index_version`)
+ * is not downloaded.
  */
-export function catalogEntryProblem(m: unknown): string | null {
+export function catalogEntryProblem(m: unknown, format: MeshFormatChoice): string | null {
   if (!m || typeof m !== 'object') return 'not an object';
   const e = m as Record<string, unknown>;
   const text = (k: string): string | null => (typeof e[k] === 'string' && (e[k] as string).trim() ? (e[k] as string) : null);
@@ -177,6 +311,10 @@ export function catalogEntryProblem(m: unknown): string | null {
   // A bare file name published beside the catalogue (meshArchiveUrl): never a URL or a path, so a catalogue cannot
   // send the plugin's downloads to another address.
   if (!ARCHIVE_NAME.test(archive)) return `archive ${archive} is not a .tar.zst file name (letters, digits, ., - and _; no path or URL)`;
+  const version = (e.format as { index_version?: unknown } | null | undefined)?.index_version;
+  if (typeof version !== 'number') return 'no format.index_version (the mesh format the entry is published in)';
+  const other = formatProblem([version], format);
+  if (other) return other;
   const built = text('build_date');
   if (!built || Number.isNaN(Date.parse(built))) return 'no valid build_date';
   if (e.chart_build_date != null && (typeof e.chart_build_date !== 'string' || Number.isNaN(Date.parse(e.chart_build_date))))
@@ -295,6 +433,9 @@ export interface LocalMesh {
   description: string;
   /** The sidecar's `build_date`, or null without a sidecar (or one without the date). */
   build_date: string | null;
+  /** The index.json versions its parts carry, each once, ascending; empty when an index could not be read. */
+  versions: number[];
+  /** Why the mesh cannot be read (no index, an index that does not parse or has no version number), or null. */
   error: string | null;
 }
 
@@ -302,7 +443,7 @@ export function localMeshes(meshDir: string | null): LocalMesh[] {
   if (!meshDir) return [];
   const one = (name: string, dir: string): LocalMesh => {
     const dirs = meshClusterDirs(dir);
-    if (!dirs.length) return { name, dir, dirs, description: '', build_date: null, error: 'no index.json or meshes.json' };
+    if (!dirs.length) return { name, dir, dirs, description: '', build_date: null, versions: [], error: 'no index.json or meshes.json' };
     const parts: string[] = [];
     let buildDate: string | null = null;
     try {
@@ -339,9 +480,9 @@ export function localMeshes(meshDir: string | null): LocalMesh[] {
           buildDate = s.build_date;
         }
       }
-      return { name, dir, dirs, description: `local: ${dir} · ${parts.join(' · ')}`, build_date: buildDate, error: null };
+      return { name, dir, dirs, description: `local: ${dir} · ${parts.join(' · ')}`, build_date: buildDate, ...meshVersions(dirs) };
     } catch (err) {
-      return { name, dir, dirs, description: `local: ${dir}`, build_date: buildDate, error: (err as Error).message };
+      return { name, dir, dirs, description: `local: ${dir}`, build_date: buildDate, versions: [], error: (err as Error).message };
     }
   };
   try {
@@ -367,10 +508,62 @@ export function localMeshes(meshDir: string | null): LocalMesh[] {
         dirs: [],
         description: `local: ${meshDir}`,
         build_date: null,
+        versions: [],
         error: (err as Error).message,
       },
     ];
   }
+}
+
+/** A mesh on disk that is not opened (it cannot be read, or is of another format than the one in use), and why. */
+export interface MeshUnused {
+  name: string;
+  dir: string;
+  why: string;
+}
+
+/**
+ * Meshes on disk split by whether they are opened under the mesh format in use (unusedWhy): `used` are the ones of
+ * that format; `unused` are the ones that cannot be read and the ones of another format, each with the reason. The
+ * downloaded copies and the owner's folder meshes both go through here.
+ */
+export function ofFormat<M extends MeshKind & { name: string; dir: string }>(
+  meshes: M[],
+  format: MeshFormatChoice
+): { used: M[]; unused: MeshUnused[] } {
+  const used: M[] = [];
+  const unused: MeshUnused[] = [];
+  for (const m of meshes) {
+    const why = unusedWhy(m, format);
+    if (why) unused.push({ name: m.name, dir: m.dir, why });
+    else used.push(m);
+  }
+  return { used, unused };
+}
+
+/** The ready downloads under a store directory (readyMeshDirs), each with its folder and its kind (meshVersions). */
+export function downloadedMeshes(
+  storeDir: string
+): (MeshKind & { name: string; dir: string; dirs: string[]; build_date: string | null })[] {
+  return readyMeshDirs(storeDir).map(m => ({ ...m, dir: path.join(storeDir, m.name), ...meshVersions(m.dirs) }));
+}
+
+/**
+ * The meshes a route opens under a configuration (meshesToOpen, of the downloads in the store folder of the format in
+ * use and the owner's folder meshes, each of that format), and the meshes left out because they cannot be read or are
+ * of another format, each with the reason found when its index was read (not one switched off: that one is not opened
+ * whatever it is).
+ */
+export function meshesInUse(
+  mesh: { storeDir: string; format: MeshFormatChoice; disabled: string[]; preferLocal: string[]; preferDownload: string[] },
+  meshDir: string | null
+): { open: { name: string; dirs: string[]; source: 'download' | 'local' }[]; unused: MeshUnused[] } {
+  const downloaded = ofFormat(mesh.storeDir ? downloadedMeshes(mesh.storeDir) : [], mesh.format);
+  const local = ofFormat(localMeshes(meshDir), mesh.format);
+  return {
+    open: meshesToOpen(downloaded.used, local.used, mesh.disabled, mesh.preferLocal, mesh.preferDownload),
+    unused: [...downloaded.unused, ...local.unused].filter(m => !mesh.disabled.includes(m.name)),
+  };
 }
 
 /** The ready meshes under a store directory: every folder with a complete marker (its build date from the marker). */
@@ -401,6 +594,8 @@ export class MeshManager {
   /** Rows set aside that have no usable name. */
   private catalogUnnamed: string[] = [];
   private catalogUrl = DEFAULT_MESH_CATALOG_URL;
+  /** The mesh format in use (MESH_FORMAT_CHOICES): the catalogue, list and store folder configured are that format's. */
+  private format: MeshFormatChoice = DEFAULT_MESH_FORMAT;
   private ticked: string[] = [];
   private disabled: string[] = [];
   private preferLocal: string[] = [];
@@ -433,7 +628,7 @@ export class MeshManager {
    * of a newer one's. Its signal is kept so a read aborted by `stop` is not
    * shared with the next `run`.
    */
-  private catalogRead: { signal: AbortSignal; url: string; done: Promise<void> } | null = null;
+  private catalogRead: { signal: AbortSignal; url: string; format: MeshFormatChoice; done: Promise<void> } | null = null;
   /** Counts catalogue reads; a read superseded by a newer one writes nothing. */
   private catalogSeq = 0;
 
@@ -447,6 +642,7 @@ export class MeshManager {
 
   /** Apply a configuration; the next `run` reconciles the store with it. */
   configure(
+    format: MeshFormatChoice,
     catalogUrl: string,
     ticked: string[],
     storeDir: string,
@@ -456,6 +652,7 @@ export class MeshManager {
     preferDownload: string[] = []
   ): void {
     this.catalogUrl = catalogUrl;
+    this.format = format;
     this.ticked = [...new Set(ticked.map(n => n.trim()).filter(Boolean))];
     this.disabled = [...new Set(disabled.map(n => n.trim()).filter(Boolean))];
     this.preferLocal = [...new Set(preferLocal.map(n => n.trim()).filter(Boolean))];
@@ -646,7 +843,8 @@ export class MeshManager {
     // Ticked meshes: missing or older than the catalogue → download, MESH_DOWNLOADS_AT_ONCE at a time. A local
     // mesh of the same name stops the download only when it was built at the same time or later (localWins); a
     // ticked name that is only a local mesh (ticked in an earlier panel) is not a catalogue mesh.
-    const localByName = new Map(localMeshes(this.meshDir).map(m => [m.name, m]));
+    // A folder mesh of another format than the one in use is not routed on, so it stops no download.
+    const localByName = new Map(this.localHere().local.map(m => [m.name, m]));
     const jobs: { entry: CatalogMesh; freshSeq: number | undefined }[] = [];
     for (const n of this.ticked) {
       // An unusable catalogue row is reported on its row (status), not fetched; the copy on disk, if any, stays.
@@ -691,16 +889,17 @@ export class MeshManager {
   private readCatalog(signal: AbortSignal): Promise<void> {
     const active = this.catalogRead;
     // A read of the catalogue configured before (a refresh pressed before `configure`) is not shared: the newer read wins.
-    if (active && !active.signal.aborted && active.url === this.catalogUrl) return active.done;
+    if (active && !active.signal.aborted && active.url === this.catalogUrl && active.format === this.format) return active.done;
     const url = this.catalogUrl;
-    const done = this.fetchCatalog(signal, url).finally(() => {
+    const format = this.format;
+    const done = this.fetchCatalog(signal, url, format).finally(() => {
       if (this.catalogRead?.done === done) this.catalogRead = null;
     });
-    this.catalogRead = { signal, url, done };
+    this.catalogRead = { signal, url, format, done };
     return done;
   }
 
-  private async fetchCatalog(signal: AbortSignal, url: string): Promise<void> {
+  private async fetchCatalog(signal: AbortSignal, url: string, format: MeshFormatChoice): Promise<void> {
     const seq = ++this.catalogSeq;
     try {
       const res = await fetch(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(CATALOG_TIMEOUT_MS)]) });
@@ -713,7 +912,7 @@ export class MeshManager {
       const problems = new Map<string, string>();
       const unnamed: string[] = [];
       (c.meshes as unknown[]).forEach((m, i) => {
-        const problem = catalogEntryProblem(m);
+        const problem = catalogEntryProblem(m, format);
         if (!problem) {
           meshes.push(m as CatalogMesh);
           return;
@@ -792,6 +991,20 @@ export class MeshManager {
     }
   }
 
+  /**
+   * The owner's folder meshes for the rows and the download pass: `otherFormat` are the readable ones of another
+   * format than the one in use, set apart with the reason (such a mesh is no copy of a row's mesh); `local` are the
+   * rest, one that cannot be read included: its row says why (LocalMesh.error).
+   */
+  private localHere(): { local: LocalMesh[]; otherFormat: MeshUnused[] } {
+    const all = localMeshes(this.meshDir);
+    const otherFormat = ofFormat(
+      all.filter(m => !m.error),
+      this.format
+    ).unused;
+    return { local: all.filter(m => !otherFormat.some(u => u.dir === m.dir)), otherFormat };
+  }
+
   /** The mesh names on disk: their folders, copies in progress and left over, and download working folders. */
   private onDisk(): string[] {
     try {
@@ -823,7 +1036,8 @@ export class MeshManager {
    * router opens (using; meshesToOpen).
    */
   status(): MeshesStatus {
-    const local = localMeshes(this.meshDir);
+    // The folder meshes of the format in use; one of another format is no row: it is listed apart (local_unused).
+    const { local, otherFormat: localUnused } = this.localHere();
     const localNames = new Set(local.map(m => m.name));
     const localByName = new Map(local.map(m => [m.name, m]));
     // A local mesh's name in the download list (ticked in an earlier panel) is not a catalogue mesh.
@@ -837,12 +1051,16 @@ export class MeshManager {
     for (const name of [...names].sort()) {
       const entry = this.catalog?.meshes.find(m => m.name === name) ?? null;
       const problem = this.catalogProblems.get(name);
-      const marker = readMarker(path.join(this.storeDir, name));
+      const dir = path.join(this.storeDir, name);
+      const marker = readMarker(dir);
+      // A complete copy that cannot be read, or of another format than the one in use, is not opened (the router's own test).
+      const otherFormat = marker ? unusedWhy(meshVersions(meshClusterDirs(dir)), this.format) : null;
+      const usableCopy = marker && !otherFormat ? marker : null;
       const ticked = this.ticked.includes(name);
       let state: MeshState = 'absent';
       if (this.removing.has(name)) state = 'removing';
       else if (this.downloading.has(name)) state = 'downloading';
-      else if (this.errors.has(name) || (problem && !marker)) state = 'error';
+      else if (this.errors.has(name) || (problem && !marker) || otherFormat) state = 'error';
       else if (marker && entry && marker.build_date !== entry.build_date) state = 'update';
       else if (marker) state = 'ready';
       const l = localByName.get(name);
@@ -854,11 +1072,11 @@ export class MeshManager {
           : 'auto';
       let using: MeshRow['using'] = null;
       let usingWhy: MeshRow['using_why'] = null;
-      if (usable && marker) {
+      if (usable && usableCopy) {
         if (choice !== 'auto') [using, usingWhy] = [choice, 'choice'];
-        else [using, usingWhy] = localWins(usable.build_date, marker.build_date) ? ['local', 'newer'] : ['download', 'newer'];
+        else [using, usingWhy] = localWins(usable.build_date, usableCopy.build_date) ? ['local', 'newer'] : ['download', 'newer'];
       } else if (usable) [using, usingWhy] = ['local', 'only'];
-      else if (marker) [using, usingWhy] = ['download', 'only'];
+      else if (usableCopy) [using, usingWhy] = ['download', 'only'];
       rows.push({
         name,
         title: DISTRICT_NAMES[name] ?? name,
@@ -876,7 +1094,11 @@ export class MeshManager {
         catalog_build_date: entry?.build_date ?? null,
         disk_build_date: marker?.build_date ?? null,
         bytes: entry?.bytes ?? marker?.bytes ?? null,
-        error: problem ? `the catalogue entry is unusable: ${problem}; not downloaded` : (this.errors.get(name) ?? null),
+        error: problem
+          ? `the catalogue entry is unusable: ${problem}; not downloaded`
+          : otherFormat
+            ? `the downloaded copy is not used: ${otherFormat}`
+            : (this.errors.get(name) ?? null),
       });
     }
     // Local meshes (the folder managed by hand), after the catalogue's; one named like a row above is in that row.
@@ -903,6 +1125,8 @@ export class MeshManager {
       });
     }
     return {
+      format: this.format,
+      local_unused: localUnused,
       catalog_url: this.catalogUrl,
       catalog_updated: this.catalog?.updated ?? null,
       catalog_error: this.catalogError,
