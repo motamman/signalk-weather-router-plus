@@ -9,11 +9,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+// The module object itself (not a copy of its names), so a test can put its own readSync in store.ts's way.
+import nodeFs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { writeGridMesh } from './fixture';
 import { meshRoute } from './route';
-import { MESH_FORMATS, meshTileFormat, MeshStore, NOCHART_FILE, NO_VALUE, TILE_COLUMNS, tileColumnOffset } from './store';
+import { MESH_FORMATS, meshTileFormat, MeshStore, NOCHART_FILE, NO_VALUE, scanNoChartTiles, TILE_COLUMNS, tileColumnOffset } from './store';
 
 const RULES = { draughtM: 2, airDraftM: 18, motorSpeedMs: 1 };
 const BOX = { west: 0, south: 0, east: 2, north: 1 };
@@ -117,6 +119,51 @@ test('a version 2 tile as read holds its header and the eight shared columns onl
       assert.equal(b[k].buffer.byteLength, 32 + b.n * 80, k);
     }
   });
+});
+
+test('a tile handed over in pieces is read whole; a reading that ends with more of the file to come is refused, never read as zeros', t => {
+  withTwins([{ i: 0, j: 0, depth: 12 }], (_v1, v2) => {
+    const store = MeshStore.open(v2);
+    const info = store.index.tiles[0];
+    const whole = store.readTileArrays(info);
+    const columns = ['corners', 'nb', 'mult', 'depth', 'clear', 'hazv', 'rev', 'flags'] as const;
+    const readSync = nodeFs.readSync;
+    // Every read hands back 40 bytes at most, as a read may with more of the file to come.
+    const pieces = t.mock.method(nodeFs, 'readSync', (fd: number, buf: Buffer, offset: number, length: number, position: number) =>
+      readSync(fd, buf, offset, Math.min(length, 40), position)
+    );
+    const inPieces = store.readTileArrays(info);
+    assert.ok(pieces.mock.callCount() > 1, 'the tile came in more than one read');
+    for (const k of columns) assert.deepEqual([...inPieces[k]], [...whole[k]], k);
+    pieces.mock.restore();
+    // The first read hands back 40 bytes and the next none, with the file its full size.
+    let reads = 0;
+    t.mock.method(nodeFs, 'readSync', (fd: number, buf: Buffer, offset: number, length: number, position: number) =>
+      reads++ === 0 ? readSync(fd, buf, offset, Math.min(length, 40), position) : 0
+    );
+    assert.throws(() => store.readTileArrays(info), /mesh tile t_0_0\.bin: read 40 of 192 bytes/);
+  });
+});
+
+test('the tiles without chart data are found alike when a tile is handed over in pieces', t => {
+  withTwins(
+    [
+      { i: 0, j: 0 },
+      { i: 1, j: 0, depth: NO_VALUE },
+    ],
+    v1 => {
+      const index = JSON.parse(fs.readFileSync(path.join(v1, 'index.json'), 'utf8'));
+      const whole = scanNoChartTiles(v1, index);
+      assert.deepEqual(whole, ['t_1_0.bin']);
+      const readSync = nodeFs.readSync;
+      // Every read hands back 3 bytes at most: less than one depth.
+      const pieces = t.mock.method(nodeFs, 'readSync', (fd: number, buf: Buffer, offset: number, length: number, position: number) =>
+        readSync(fd, buf, offset, Math.min(length, 3), position)
+      );
+      assert.deepEqual(scanNoChartTiles(v1, index), whole);
+      assert.ok(pieces.mock.callCount() > 2, 'the depths came in more than one read a tile');
+    }
+  );
 });
 
 test('a version 2 mesh has no tile without chart data: none is looked for, none is left out', () => {

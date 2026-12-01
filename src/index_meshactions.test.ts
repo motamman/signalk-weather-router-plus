@@ -3,29 +3,30 @@
  * plugin: a mesh button pressed before the services are up acts on this start's mesh settings (its format, catalogue
  * and store folder), and stop waits for the action under way. The plugin is started with a coastline path that does
  * not exist, so start ends before the services (no workers, no downloads); its web folder and data folder are
- * temporary ones, and the catalogue is served on 127.0.0.1.
+ * temporary ones, and the catalogue is answered in this process (the test's own fetch), so nothing reaches a network.
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
-import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import plugin from './index';
 
 type Handler = (req: unknown, res: unknown) => unknown;
 
-test('a mesh action on a plugin still starting uses its own mesh settings; stop waits for the action under way', async () => {
+test('a mesh action on a plugin still starting uses its own mesh settings; stop waits for the action under way', async t => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrp-index-data-'));
   const publicDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wrp-index-public-'));
   let catalogReads = 0;
-  const server = http.createServer((req, res) => {
-    if (req.url === '/mesh-v2/mesh/index.json') catalogReads++;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ version: 1, updated: '2026-12-01T00:00:00Z', meshes: [] }));
+  const catalogUrl = 'https://catalogue.invalid/mesh-v2/mesh/index.json';
+  // The catalogue is answered here, in this process: a fetch of any other address fails the test, and none reaches a network.
+  t.mock.method(globalThis, 'fetch', async (input: unknown) => {
+    if (String(input) !== catalogUrl) throw new Error(`the test fetched ${String(input)}`);
+    catalogReads++;
+    return new Response(JSON.stringify({ version: 1, updated: '2026-12-01T00:00:00Z', meshes: [] }), {
+      headers: { 'content-type': 'application/json' },
+    });
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  const catalogUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}/mesh-v2/mesh/index.json`;
   /** Every save of the options, each held until released. */
   const saves: { options: { mesh?: { formats?: { v2?: { downloads?: string[] } } } }; release: () => void }[] = [];
   const errors: string[] = [];
@@ -101,7 +102,6 @@ test('a mesh action on a plugin still starting uses its own mesh settings; stop 
     assert.equal(refused.status, 503, JSON.stringify(refused.body));
   } finally {
     await p.stop();
-    await new Promise(resolve => server.close(resolve));
     for (const d of [dataDir, publicDir]) fs.rmSync(d, { recursive: true, force: true });
   }
 });

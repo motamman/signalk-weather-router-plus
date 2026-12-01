@@ -145,6 +145,22 @@ export function meshTileFormat(version: unknown): MeshTileFormat | undefined {
 }
 
 const HEADER_BYTES = 32;
+
+/**
+ * Read an open file from `position` until `buf` is full or the file ends; returns the bytes read. One read may hand back
+ * fewer bytes than were asked for while more of the file is still to come, so it is asked again from where it stopped.
+ * The one place a tile file's bytes are read (readTileArrays, scanNoChartTiles).
+ */
+function readAt(fd: number, buf: Buffer, position: number): number {
+  let got = 0;
+  while (got < buf.length) {
+    const read = fs.readSync(fd, buf, got, buf.length - got, position + got);
+    if (read === 0) break;
+    got += read;
+  }
+  return got;
+}
+
 /** The tiles without chart data, kept in the mesh folder: { version, indexSize, indexMtimeMs, files }. */
 export const NOCHART_FILE = '.wrp-nochart.json';
 const NOCHART_VERSION = 1;
@@ -156,8 +172,9 @@ export function scanNoChartTiles(dir: string, index: MeshIndex): string[] {
     const fd = fs.openSync(path.join(dir, t.file), 'r');
     try {
       const buf = Buffer.alloc(t.n * 4);
-      fs.readSync(fd, buf, 0, buf.length, HEADER_BYTES + t.n * tileColumnOffset('depth'));
-      let none = t.n > 0;
+      // A depth column the file does not hold whole says nothing about the tile: it stays in the mesh, and reading it
+      // says what is wrong with the file (readTileArrays).
+      let none = t.n > 0 && readAt(fd, buf, HEADER_BYTES + t.n * tileColumnOffset('depth')) === buf.length;
       for (let a = 0; a < t.n && none; a++) none = buf.readFloatLE(a * 4) === NO_VALUE;
       if (none) out.push(t.file);
     } finally {
@@ -513,8 +530,11 @@ export class MeshStore {
     let size: number;
     try {
       size = fs.fstatSync(fd).size;
+      const got = readAt(fd, buf, 0);
+      // The reading ended with more of the file to come: the tile is refused, never read as zeros.
+      if (got < buf.length && got < size) throw new Error(`mesh tile ${info.file}: read ${got} of ${buf.length} bytes`);
       // A file shorter than what is asked for leaves the rest as nothing (the checks below then say what is wrong).
-      buf.fill(0, fs.readSync(fd, buf, 0, buf.length, 0));
+      buf.fill(0, got);
     } finally {
       fs.closeSync(fd);
     }
