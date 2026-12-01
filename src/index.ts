@@ -48,7 +48,8 @@ import { hasStep, TilePrebuilder } from './plugin/prebuild';
 import { runLastMs, type ArcoRun } from './data/arco';
 import { gshhgInstalled, gshhgInstalledAt, unreadableCoastlines } from './geo/gshhg';
 import { Coastline } from './plugin/coastline';
-import { MESH_FORMAT_CHOICES, MeshManager, meshesInUse, meshSettingsPath, meshWithDownloads } from './plugin/meshes';
+import { MESH_FORMAT_CHOICES, MeshManager, meshesInUse, meshWithDownloads } from './plugin/meshes';
+import { MeshActions } from './plugin/meshactions';
 import {
   coarseFile,
   coarseKey,
@@ -155,7 +156,13 @@ interface SignalKPlugin {
   getOpenApi?: () => Record<string, unknown>;
 }
 
-export = function plugin(app: SkApp): SignalKPlugin {
+/** Where the plugin finds its own files. Signal K gives none, and the package's are used; a test gives a copy. */
+interface PluginFiles {
+  /** The web app's folder: served, and re-dated and tagged at a start after its files changed (plugin/webfiles.ts). */
+  publicDir: string;
+}
+
+export = function plugin(app: SkApp, files: PluginFiles = { publicDir: path.join(__dirname, '..', 'public') }): SignalKPlugin {
   let config: ResolvedConfig | null = null;
   let jobs: JobManager | null = null;
   /** Departure windows (windows.ts): created with the job manager. */
@@ -221,6 +228,8 @@ export = function plugin(app: SkApp): SignalKPlugin {
   let tidesRun: ArcoRun | null = null;
   /** Bumped by every start/stop, so a start still downloading the coastline does not carry on after a stop. */
   let startGen = 0;
+  /** The panel's mesh actions of this start (plugin/meshactions.ts): made by start, closed and waited for by stop. */
+  let meshActions: MeshActions<PluginConfig> | null = null;
   /** A route started before the first forecast was ready: sent to the route worker when it is (see startServices). */
   let waitingForForecast: Job | null = null;
   /** The job last sent to the route worker: only it can be cancelled through the worker's flag (see cancelRunning). */
@@ -338,7 +347,7 @@ export = function plugin(app: SkApp): SignalKPlugin {
   }
 
   const log = (msg: string): void => app.debug(msg);
-  const publicDir = path.join(__dirname, '..', 'public');
+  const publicDir = files.publicDir;
   const isTs = __filename.endsWith('.ts');
   const workerPath = path.join(__dirname, 'plugin', isTs ? 'worker.ts' : 'worker.js');
   const execArgv = isTs ? ['--import', 'tsx'] : [];
@@ -1253,6 +1262,38 @@ export = function plugin(app: SkApp): SignalKPlugin {
       throw err;
     }
     const gen = ++startGen;
+    // The mesh manager has this start's settings from here on, not only once the services are up: a mesh button
+    // pressed while the coastline is still downloading reads this configuration's catalogue and store folder.
+    meshes.configure(
+      config.mesh.format,
+      config.mesh.catalogUrl,
+      config.mesh.downloads,
+      config.mesh.storeDir,
+      config.mesh.disabled,
+      config.meshDir,
+      config.mesh.preferLocal,
+      config.mesh.preferDownload
+    );
+    // A mesh action changes the download list of the mesh format in use in the plugin's own options (saved, no
+    // restart), and the list in use with it; one at a time, and stop waits for the one under way (meshactions.ts).
+    meshActions = new MeshActions<PluginConfig>({
+      current: () => {
+        if (!config) throw new NotStartedError();
+        return { format: config.mesh.format, downloads: config.mesh.downloads };
+      },
+      save: async (format, downloads) => {
+        const next: PluginConfig = { ...pluginOptions, mesh: meshWithDownloads(pluginOptions?.mesh, format, downloads) };
+        if (app.savePluginOptions)
+          await new Promise<void>((resolve, reject) => app.savePluginOptions!(next, err => (err ? reject(err) : resolve())));
+        return next;
+      },
+      apply: (saved, downloads) => {
+        pluginOptions = saved;
+        if (config) config.mesh.downloads = downloads;
+      },
+      manager: meshes,
+      answer: () => ({ ...meshes.status(), rough_cut: roughCutStatus() }),
+    });
     const dataDir = app.getDataDirPath();
     // The server sends signalk-internet's last state with the subscription: the coastline below already sees it.
     internet.start();
@@ -1275,7 +1316,8 @@ export = function plugin(app: SkApp): SignalKPlugin {
       .download(dataDir, () => gen === startGen && !stopped)
       .then(ok => {
         if (!ok || !settings || gen !== startGen || stopped) return;
-        config = resolve(options, settings.values);
+        // The options as they are now: a mesh action during the download has changed the list in them.
+        config = resolve(pluginOptions, settings.values);
         void cutCoastThenStart(dataDir, gen);
       });
   }
@@ -1327,17 +1369,8 @@ export = function plugin(app: SkApp): SignalKPlugin {
   /** Workers, jobs, tiles and timers, once the coastline is known. */
   function startServices(dataDir: string): void {
     if (!config) return;
-    // Managed chart meshes: read the catalogue, download the ticked ones, drop the rest; daily thereafter. Not awaited.
-    meshes.configure(
-      config.mesh.format,
-      config.mesh.catalogUrl,
-      config.mesh.downloads,
-      config.mesh.storeDir,
-      config.mesh.disabled,
-      config.meshDir,
-      config.mesh.preferLocal,
-      config.mesh.preferDownload
-    );
+    // Managed chart meshes (configured in start): read the catalogue, download the ticked ones, drop the rest; daily
+    // thereafter. Not awaited.
     meshes.run();
     tiles = new TileService(
       new TileStore({ root: path.join(dataDir, 'overlay-tiles'), capBytes: config.overlayCache.diskCapBytes, log }),
@@ -1426,6 +1459,10 @@ export = function plugin(app: SkApp): SignalKPlugin {
     coastCutCtrl?.abort();
     coastCut.error = null;
     stopServices('plugin stopped');
+    // The mesh action under way ends first (the manager's stop above has ended its catalogue read): it belongs to
+    // this start, and the configuration it changes is cleared below. Signal K waits for stop() before the next start().
+    await meshActions?.close();
+    meshActions = null;
     refreshPosition = null;
     positionRefreshFor = null;
     refreshHeld = false;
@@ -1620,42 +1657,11 @@ export = function plugin(app: SkApp): SignalKPlugin {
         void rebuildRoughCuts();
         return roughCutStatus();
       },
-      // A mesh action from the panel: the download list of the mesh format in use changes in the plugin's own
-      // options (saved, no restart), the manager takes the new list, and a pass runs. The answer carries the list
-      // and where its format keeps its settings, so the panel's form does not put an old one back on its next Save.
+      // A mesh action from the panel (plugin/meshactions.ts). The answer carries the list and where its format keeps
+      // its settings, so the panel's form does not put an old one back on its next Save.
       meshAction: async (name, action) => {
-        if (!config || !pluginOptions || stopped) throw new NotStartedError();
-        // The start this action belongs to, and its mesh format (the format changes only with a restart). After each
-        // wait the action goes on only under that same start: a stop has cleared the configuration, and a start since
-        // has its own list, which may be another format's.
-        const gen = startGen;
-        const format = config.mesh.format;
-        const sameStart = (): ResolvedConfig => {
-          if (!config || stopped || gen !== startGen) throw new NotStartedError();
-          return config;
-        };
-        const list = new Set(config.mesh.downloads);
-        if (action === 'remove' || action === 'cancel') list.delete(name);
-        else list.add(name);
-        const downloads = [...list];
-        const next: PluginConfig = { ...pluginOptions, mesh: meshWithDownloads(pluginOptions.mesh, format, downloads) };
-        if (app.savePluginOptions)
-          await new Promise<void>((resolve, reject) => app.savePluginOptions!(next, err => (err ? reject(err) : resolve())));
-        // Only once the options are saved: a failed save leaves no request behind for a later pass to act on.
-        sameStart().mesh.downloads = downloads;
-        pluginOptions = next;
-        meshes.setDownloads(downloads);
-        if (action === 'redownload') meshes.redownload(name);
-        if (action === 'download' || action === 'update') meshes.request(name);
-        if (action === 'cancel') meshes.cancel(name);
-        await meshes.refresh();
-        sameStart();
-        return {
-          downloads,
-          downloads_settings_path: meshSettingsPath(format),
-          ...meshes.status(),
-          rough_cut: roughCutStatus(),
-        };
+        if (!meshActions) throw new NotStartedError();
+        return meshActions.run(name, action);
       },
       noteTileRequest: (z, x, y) => prebuilder?.noteRequest(z, x, y),
       publicDir,

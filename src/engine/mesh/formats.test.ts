@@ -13,7 +13,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { writeGridMesh } from './fixture';
 import { meshRoute } from './route';
-import { MESH_FORMATS, meshTileFormat, MeshStore, NOCHART_FILE, NO_VALUE } from './store';
+import { MESH_FORMATS, meshTileFormat, MeshStore, NOCHART_FILE, NO_VALUE, TILE_COLUMNS, tileColumnOffset } from './store';
 
 const RULES = { draughtM: 2, airDraftM: 18, motorSpeedMs: 1 };
 const BOX = { west: 0, south: 0, east: 2, north: 1 };
@@ -41,6 +41,45 @@ test('the formats: a tile holds 80 bytes a triangle in version 1 and 122 in vers
   withTwins([{ i: 0, j: 0 }], (v1, v2) => {
     assert.equal(fs.statSync(path.join(v1, 't_0_0.bin')).size, 32 + 2 * 80);
     assert.equal(fs.statSync(path.join(v2, 't_0_0.bin')).size, 32 + 2 * 122);
+  });
+});
+
+test("the columns: one table gives each format's tile size and where a column starts", () => {
+  // The columns in file order, as the mesh build's format names them (s57Work docs/MESH.md, Output).
+  assert.deepEqual(
+    TILE_COLUMNS.map(c => c[0]),
+    [
+      'corners',
+      'neighbours',
+      'mult',
+      'depth',
+      'clear',
+      'hazv',
+      'rev',
+      'flags',
+      'sideFlags',
+      'sideClear',
+      'sideHazv',
+      'cornerFlags',
+      'cornerVal',
+    ]
+  );
+  const sizes = TILE_COLUMNS.map(c => c[1] as number);
+  const sum = (count: number): number => sizes.slice(0, count).reduce((a, b) => a + b, 0);
+  for (const v of [1, 2]) assert.equal(MESH_FORMATS[v].triangleBytes, sum(MESH_FORMATS[v].columns), `version ${v}`);
+  assert.deepEqual([MESH_FORMATS[1].columns, MESH_FORMATS[2].columns], [8, TILE_COLUMNS.length]);
+  TILE_COLUMNS.forEach((c, k) => assert.equal(tileColumnOffset(c[0]), sum(k), c[0]));
+  // The depth column is where the fixture writes it: a tile's depths are read back from that offset alone.
+  withTwins([{ i: 0, j: 0, depth: 12 }], (v1, v2) => {
+    for (const dir of [v1, v2]) {
+      const tile = fs.readFileSync(path.join(dir, 't_0_0.bin'));
+      const n = tile.readUInt32LE(8);
+      assert.deepEqual(
+        Array.from({ length: n }, (_x, t) => tile.readFloatLE(32 + n * tileColumnOffset('depth') + t * 4)),
+        [12, 12],
+        dir
+      );
+    }
   });
 });
 

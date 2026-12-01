@@ -154,6 +154,13 @@ uses [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- **Two chart mesh buttons pressed together both count.** Download,
+  Update, Download again, Remove and Cancel in the configuration panel
+  each change the download list in the plugin's options. Two pressed
+  close together both started from the same list, and the one whose save
+  ended last put its list over the other's. They now run one at a time,
+  each from the list the one before it left. A plugin stop waits for the
+  one under way, so its list is never written into a later start.
 - **A route on an ensemble member finds every member of the cycle in use.**
   While an ensemble set ran, a route asking for a member of that same cycle
   that the set had not taken was refused as "not on disk", though it was on

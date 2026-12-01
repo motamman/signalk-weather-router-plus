@@ -76,24 +76,67 @@ export const NO_HAZARD = 1e9;
 /** hazv of a hazard whose charted depth is unknown: blocked for any draught. */
 export const HAZARD_DEPTH_UNKNOWN = -1e9;
 
+/**
+ * A tile file's columns after its header, in file order, each with the bytes it holds per triangle (the file's
+ * comment has their types). The one place a column's size is written: a format's tile size (MESH_FORMATS), where a
+ * column starts (tileColumnOffset) and how much of a tile is read (readTileArrays) are worked out from it. A format
+ * holds the first so many of them: the eight of a triangle itself, then the five marks of its sides and corners.
+ */
+export const TILE_COLUMNS = [
+  ['corners', 48],
+  ['neighbours', 12],
+  ['mult', 4],
+  ['depth', 4],
+  ['clear', 4],
+  ['hazv', 4],
+  ['rev', 3],
+  ['flags', 1],
+  ['sideFlags', 3],
+  ['sideClear', 12],
+  ['sideHazv', 12],
+  ['cornerFlags', 3],
+  ['cornerVal', 12],
+] as const;
+export type TileColumn = (typeof TILE_COLUMNS)[number][0];
+
+/** Bytes per triangle of the first `count` columns of a tile. */
+function tileColumnBytes(count: number): number {
+  let bytes = 0;
+  for (let k = 0; k < count; k++) bytes += TILE_COLUMNS[k][1];
+  return bytes;
+}
+
+/** Bytes per triangle of the columns that come before `column` in a tile: where it starts, after the header, for n triangles at n times this. */
+export function tileColumnOffset(column: TileColumn): number {
+  return tileColumnBytes(TILE_COLUMNS.findIndex(c => c[0] === column));
+}
+
+/** The columns readTileArrays reads, the first of every format: a triangle's own (TileArrays). */
+const TRIANGLE_COLUMNS = 8;
+
 /** One tile format: what a mesh folder of that index.json version holds. */
 export interface MeshTileFormat {
   /** The first eight bytes of every tile file. */
   magic: string;
-  /** Bytes a tile file holds per triangle after its header (the columns of the file's comment, summed). */
+  /** How many of TILE_COLUMNS a tile holds, from the first. */
+  columns: number;
+  /** Bytes a tile file holds per triangle after its header: those columns, summed. */
   triangleBytes: number;
   /** The build meshed every tile of its rectangle, so the tiles no chart covers are found and left out on opening (the file's comment). */
   unchartedTiles: boolean;
 }
 
+function tileFormat(magic: string, columns: number, unchartedTiles: boolean): MeshTileFormat {
+  return { magic, columns, triangleBytes: tileColumnBytes(columns), unchartedTiles };
+}
+
 /**
- * The tile formats this code reads, by index.json version; the one place a version, its magic and its tile size are
- * named. Version 1: 48 + 12 + 4 × 4 + 3 + 1 bytes per triangle. Version 2: the same, then 3 + 12 + 12 + 3 + 12 for the
- * marks on sides and corners.
+ * The tile formats this code reads, by index.json version; the one place a version, its magic and its columns are
+ * named. Version 1 holds a triangle's own columns; version 2 holds those and the marks on its sides and corners.
  */
 export const MESH_FORMATS: Readonly<Record<number, MeshTileFormat>> = {
-  1: { magic: 'WRPMESH1', triangleBytes: 80, unchartedTiles: true },
-  2: { magic: 'WRPMESH2', triangleBytes: 122, unchartedTiles: false },
+  1: tileFormat('WRPMESH1', TRIANGLE_COLUMNS, true),
+  2: tileFormat('WRPMESH2', TILE_COLUMNS.length, false),
 };
 
 /** The tile format of an index.json version, or undefined for a version this code does not read. */
@@ -102,8 +145,6 @@ export function meshTileFormat(version: unknown): MeshTileFormat | undefined {
 }
 
 const HEADER_BYTES = 32;
-/** Bytes per triangle of the eight columns both formats hold, first in a tile (the file's comment): 48 + 12 + 4 × 4 + 3 + 1. */
-const SHARED_TRIANGLE_BYTES = 80;
 /** The tiles without chart data, kept in the mesh folder: { version, indexSize, indexMtimeMs, files }. */
 export const NOCHART_FILE = '.wrp-nochart.json';
 const NOCHART_VERSION = 1;
@@ -115,8 +156,7 @@ export function scanNoChartTiles(dir: string, index: MeshIndex): string[] {
     const fd = fs.openSync(path.join(dir, t.file), 'r');
     try {
       const buf = Buffer.alloc(t.n * 4);
-      // The depth column follows the header, the corners, the neighbours and the multipliers.
-      fs.readSync(fd, buf, 0, buf.length, HEADER_BYTES + t.n * (48 + 12 + 4));
+      fs.readSync(fd, buf, 0, buf.length, HEADER_BYTES + t.n * tileColumnOffset('depth'));
       let none = t.n > 0;
       for (let a = 0; a < t.n && none; a++) none = buf.readFloatLE(a * 4) === NO_VALUE;
       if (none) out.push(t.file);
@@ -462,49 +502,43 @@ export class MeshStore {
   /**
    * One tile's arrays as stored: corners (the build's x = lon × xScale, y =
    * lat), neighbours as global triangle ids (-1 = none), and the per-triangle
-   * fields. Views over one buffer read from disk.
+   * fields. Views over one buffer, which holds the header and a triangle's own columns (TRIANGLE_COLUMNS) and nothing
+   * else: only those bytes are read from the file, so the marks a version 2 tile holds after them are neither read nor
+   * kept. The whole file's length is checked from its size on disk.
    */
   readTileArrays(info: MeshTileInfo): TileArrays {
-    let buf: Buffer = fs.readFileSync(path.join(this.dir, info.file));
+    // The reader's own memory, from its start: the columns after the 32-byte header are then aligned for their views.
+    const buf = Buffer.allocUnsafeSlow(HEADER_BYTES + info.n * tileColumnBytes(TRIANGLE_COLUMNS));
+    const fd = fs.openSync(path.join(this.dir, info.file), 'r');
+    let size: number;
+    try {
+      size = fs.fstatSync(fd).size;
+      // A file shorter than what is asked for leaves the rest as nothing (the checks below then say what is wrong).
+      buf.fill(0, fs.readSync(fd, buf, 0, buf.length, 0));
+    } finally {
+      fs.closeSync(fd);
+    }
     if (buf.toString('latin1', 0, 8) !== this.format.magic) throw new Error(`mesh tile ${info.file}: bad magic`);
     const n = buf.readUInt32LE(8);
     if (n !== info.n) throw new Error(`mesh tile ${info.file}: ${n} triangles, index says ${info.n}`);
     const bytes = HEADER_BYTES + n * this.format.triangleBytes;
-    if (buf.length !== bytes) throw new Error(`mesh tile ${info.file}: ${buf.length} bytes, expected ${bytes}`);
-    // A version 2 tile goes on past the eight columns read here: the views are laid over a copy that ends with them,
-    // so what they keep in memory holds none of the columns that are not read.
-    const shared = HEADER_BYTES + n * SHARED_TRIANGLE_BYTES;
-    if (buf.length > shared) {
-      const own = Buffer.allocUnsafeSlow(shared);
-      buf.copy(own, 0, 0, shared);
-      buf = own;
-    }
-    // Typed-array views need 8-byte alignment; a small file may come from Node's shared pool.
-    if ((buf.byteOffset + HEADER_BYTES) % 8 !== 0) buf = Buffer.from(buf);
-    let at = buf.byteOffset + HEADER_BYTES;
-    const f32 = (len: number): Float32Array => {
-      const a = new Float32Array(buf.buffer, at, len);
-      at += len * 4;
-      return a;
-    };
-    const corners = new Float64Array(buf.buffer, at, n * 6);
-    at += n * 48;
-    const nb = new Int32Array(buf.buffer, at, n * 3);
-    at += n * 12;
+    if (size !== bytes) throw new Error(`mesh tile ${info.file}: ${size} bytes, expected ${bytes}`);
+    /** Where a column starts in the buffer. */
+    const at = (column: TileColumn): number => buf.byteOffset + HEADER_BYTES + n * tileColumnOffset(column);
+    const corners = new Float64Array(buf.buffer, at('corners'), n * 6);
+    const nb = new Int32Array(buf.buffer, at('neighbours'), n * 3);
     // A neighbour in a tile left out (no chart data): the side is the mesh's outer edge.
     if (this.gaps.length)
       for (let q = 0; q < n * 3; q++) {
         const g = nb[q];
         if (g >= 0 && (g < info.first || g >= info.first + n) && this.inGap(g)) nb[q] = -1;
       }
-    const mult = f32(n);
-    const depth = f32(n);
-    const clear = f32(n);
-    const hazv = f32(n);
-    const rev = new Int8Array(buf.buffer, at, n * 3);
-    at += n * 3;
-    const flags = new Uint8Array(buf.buffer, at, n);
-    // The eight columns both formats share end here; what follows in a version 2 tile (the file's comment) is not read.
+    const mult = new Float32Array(buf.buffer, at('mult'), n);
+    const depth = new Float32Array(buf.buffer, at('depth'), n);
+    const clear = new Float32Array(buf.buffer, at('clear'), n);
+    const hazv = new Float32Array(buf.buffer, at('hazv'), n);
+    const rev = new Int8Array(buf.buffer, at('rev'), n * 3);
+    const flags = new Uint8Array(buf.buffer, at('flags'), n);
     return { n, corners, nb, mult, depth, clear, hazv, rev, flags };
   }
 
